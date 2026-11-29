@@ -90,16 +90,6 @@ def test_on_never_sets_above_the_ceiling(theme, words):
     assert all(l.size <= ceiling + 1e-9 for l in lays if l)
 
 
-@pytest.mark.parametrize("theme", _THEMES)
-@pytest.mark.parametrize("words", _SETS[:4], ids=range(4))
-def test_on_a_full_card_never_sets_larger_than_off(theme, words):
-    """With several entries the box is the same fit with less room."""
-    _, _, off = _lay(theme, words, enforce=False)
-    _, _, on = _lay(theme, words, enforce=True)
-    size = lambda lays: max(l.size for l in lays if l)
-    assert size(on) <= size(off) + 1e-9
-
-
 def test_off_lets_a_wrap_grow_below_the_box():
     """The behaviour the switch exists to turn off — and still the default."""
     face, slots, lays = _lay("anniversary", tb.WORDS, enforce=False)
@@ -180,3 +170,72 @@ def test_card_overlay_honours_the_theme_flag(monkeypatch):
     absent, off, on = render(None), render(False), render(True)
     assert absent == off
     assert on != off
+
+
+# yael-inbar's PRODUCTION settings (2026-11-29): the box, the pinned size, the
+# deck rhythm of 27.55 card units and a wrap gap equal to the entry gap. Five
+# lines at that rhythm are 110 units in a 97-unit box, so before the rhythm
+# was allowed to give every wrap was refused and a long phrase set on one line
+# at whatever the width allowed: 3.28 here.
+_YAEL_CELL = [0.0, 0.0, 223.92, 312.0]
+_CAFE = tb.CAFE
+
+
+def _yael_prod_slots():
+    y0, y1 = 0.3634, 0.6742
+    step = (y1 - y0) / 4
+    return [{"x0": 0.1636 * 223.92, "x1": 0.8145 * 223.92,
+             "y0": (y0 + i * step) * 312, "y1": (y0 + (i + 1) * step) * 312,
+             "color": "#000"} for i in range(4)]
+
+
+def _yael_prod(words, enforce):
+    face = rp._word_face(_CAFE, None)
+    slots = _yael_prod_slots()
+    lays = rp._word_layouts(
+        slots, words, face, face.ref, cell=_YAEL_CELL, word_size=20.44,
+        safe=rp._CARD_SAFE, room_bottom=0.8 * 312, even_lines=True,
+        deck_pitch=27.55, wrap_pitch=1.0, enforce_box=enforce)
+    return face, slots, lays
+
+
+@pytest.mark.parametrize("words", [
+    ["שירה בקריוקי בשתיים בלילה", "אבא", "ים", "ריקודים"],
+    ["שירה בקריוקי בשתיים בלילה", "מסיכה לפנים לפני החתונה",
+     "תמונה מטושטשת מהמסיבה", "ריקודים"],
+    ["מסיכה לפנים לפני החתונה"],
+], ids=["one-long", "three-long", "lone"])
+def test_a_fixed_deck_rhythm_gives_way_inside_the_box(words):
+    face, slots, lays = _yael_prod(words, enforce=True)
+    live = [l for l in lays if l]
+    assert all(l.size >= 12.0 for l in live), [l.size for l in live]
+    assert all(l.size <= 20.44 + 1e-9 for l in live)
+    top, bottom = _ink(face, lays)
+    box_top, box_bottom = rp._word_box(slots)
+    assert box_top - _EPS <= top and bottom <= box_bottom + _EPS, (top, bottom)
+
+
+def test_the_deck_keeps_one_rhythm_capped_to_the_box():
+    """yael-inbar's 27.55 rhythm is taller than its box's own slot step, so
+    under the box it is capped to that step — the same number on every card,
+    so cards that do not wrap still share one rhythm."""
+    slots = _yael_prod_slots()
+    centres_cal = [(s["y0"] + s["y1"]) / 2 for s in slots]
+    box_step = round((centres_cal[-1] - centres_cal[0]) / 3, 2)
+    for words in (["אבא", "ים", "ריקודים", "מסיבה"],
+                  ["שירה בקריוקי בשתיים בלילה", "אבא", "ים", "ריקודים"]):
+        _, _, lays = _yael_prod(words, enforce=True)
+        centres = [l.center for l in lays if l]
+        steps = {round(b - a, 2) for a, b in zip(centres, centres[1:])}
+        assert steps == {box_step}, (words, steps, box_step)
+
+
+def test_the_rhythm_gives_for_a_wrap_that_sets_larger():
+    """grapefruit's long phrases: at the deck rhythm no wrap fits its box, at a
+    free pitch they wrap and set larger than one line each could."""
+    face, slots, lays = _lay("grapefruit", [tb._LONG] * 4, enforce=True)
+    live = [l for l in lays if l]
+    assert sum(len(l.lines) for l in live) > len(live)
+    top, bottom = _ink(face, lays)
+    box_top, box_bottom = rp._word_box(slots)
+    assert box_top - _EPS <= top and bottom <= box_bottom + _EPS
