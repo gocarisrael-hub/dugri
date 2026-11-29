@@ -2394,6 +2394,8 @@
     );
     const combo = new Array(live.length);
     let best = null;
+    // The best FREE-PITCH answer, kept apart from `best` (see THE RHYTHM GIVES).
+    let bestF = null;
     const score = () => {
       const counts = {};
       live.forEach((i, k) => {
@@ -2413,6 +2415,40 @@
       });
       const liveC = live.map((i) => centers[i]);
       const lead = cardLead(flat, count, boldW);
+      const total = combo.reduce((a, b) => a + b, 0);
+      if (band && $('wBox').checked) {
+        /* THE RHYTHM GIVES, as the press lets it inside an enforced box (#782):
+         one pitch for every line, never under what the glyphs need (lead x
+         size) and opened up to the band step where the box has room. Scored
+         from the width-bound size, before any rhythm term below touches it. */
+        const boxH = band[1] - band[0];
+        const ink = inkReach(flat[0])[0] + inkReach(flat[flat.length - 1])[1];
+        const gaps = flat.length - 1;
+        let fs = size;
+        let fwhy = why;
+        if (ink + gaps * lead > 0) {
+          const v = boxH / (ink + gaps * lead);
+          if (v < fs) {
+            fs = v;
+            fwhy = 'height';
+          }
+        }
+        if (fs > 0) {
+          const step = pitchUnits();
+          const gap = gaps ? Math.max(lead * fs, Math.min(step, (boxH - ink * fs) / gaps)) : step;
+          if (bestF === null || fs > bestF.size || (fs === bestF.size && total < bestF.total))
+            bestF = {
+              size: fs,
+              counts: Object.assign({}, counts),
+              lead,
+              total,
+              why: fwhy,
+              pitch,
+              free: true,
+              freePitch: gap,
+            };
+        }
+      }
       if (ratio && ratio > 0 && band) {
         // the box, shared by the rows that sit in it
         const rows_n = Math.max(1, live.length);
@@ -2507,7 +2543,6 @@
         }
         if (size <= 0) return; // this wrapping does not fit in the box at all
       }
-      const total = combo.reduce((a, b) => a + b, 0);
       if (best === null || size > best.size || (size === best.size && total < best.total))
         best = { size, counts: Object.assign({}, counts), lead, total, why, pitch };
     };
@@ -2522,6 +2557,10 @@
       }
     };
     walk(0);
+    // The press's rule: the rhythm is given up only for a free-pitch answer that
+    // WRAPS and sets larger (or when the rhythm cannot set the card at all).
+    if (bestF && (best === null || (bestF.total > live.length && bestF.size > best.size)))
+      return bestF;
     if (best === null)
       return fitCard(cands, centers, uniform, room, count, boldW, rows, null, band, 0);
     return best;
@@ -2702,6 +2741,8 @@
       wWord,
       rowW,
       step,
+      free: !!(solved && solved.free),
+      freePitch: solved && solved.free ? solved.freePitch : null,
       lead: solved ? solved.lead : markerLead,
       fit: raw,
       fat,
@@ -3064,7 +3105,9 @@
       const latinOnly = hasLat(x.w) && !hasHeb(x.w);
       const size = latinOnly ? fit.en : fit.he;
       lines.forEach((ln, j) => {
-        if (n || j) y += fit.step * (j ? tight : 1);
+        // A free-pitch card (the box's rhythm gave way) steps every line by one
+        // pitch, as the press grid does; otherwise the band's rhythm stands.
+        if (n || j) y += fit.free ? fit.freePitch : fit.step * (j ? tight : 1);
         const base = y + fit.he * CENTER_DROP;
         if (j === 0) {
           const d = el('text', {
