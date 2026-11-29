@@ -174,14 +174,16 @@ anything else — or typed nothing — with no session to match it against is ex
 the one nobody can account for. Only a type this build knows to be money going
 back stays silent, the same rule the matched case follows.
 
-Refunds and cancellations (`CREDIT`, `CANCEL`, `REFUTE`, `REVERSAL`) are never
-reported, though they carry the order's token. A money-back type this build does
+Refunds are never reported, though they may carry the order's token. On the real
+terminal a refund has an EMPTY `txn_type` and `tranmode` `C<index of the charge>`
+(production rows, 2026-11-03); the docs' names (`CREDIT`, `CANCEL`, `REFUTE`,
+`REVERSAL`) count as refunds too. A bare `C` with no index is not that shape and
+is reported like any other row. A money-back type this build does
 not know by name is ignored on the same grounds, but **only once every purchase
 the row could belong to is already paid** — an unknown `txn_type` on an UNPAID
 purchase is reported like any other row that did not settle. Only `DEBIT`
-settles, and the string a normal iframe charge reports is unconfirmed until the
-staging test, so were it anything else, ignoring it would swallow every payment
-in silence.
+settles (the string production charges report), so were Tranzila ever to report
+a charge under another string, ignoring it would swallow every payment in silence.
 
 - sweeps that have failed for `TRANZILA_SWEEP_FAIL_ALERT_MS` (Reports API down,
   timeouts, the page limit), repeated at most every 3 hours while it goes on, and
@@ -283,17 +285,17 @@ show "No content yet", open it in a browser.
 - Apple Pay in the iframe:
   https://docs.tranzila.com/docs/payments-and-billing/apple-pay-iframe
 
-Not yet confirmed against a real transaction, so the staging test must show
-them: the `amount` unit, the exact `txn_type` / `tranmode` a normal iframe charge
-reports, that the report always carries `tranmode` (a DEBIT reported without one
-still settles), that the user-defined field appears on the row, **what a day with
+Confirmed from production rows (2026-11-03): `amount` is agorot, a normal iframe
+charge reports `txn_type` `DEBIT` with `tranmode` `A`, and a refund has an empty
+`txn_type` with `tranmode` `C<index>`. Still unconfirmed: that the report always
+carries `tranmode` (a DEBIT reported without one still settles), **what a day with
 no transactions answers** (an empty list, a missing key, or an error code — a
-reply with no error code and no transactions is read as an empty day), and **the
-exact `txn_type` a refund and a cancellation report** (a money-back type this
-build does not know by name is ignored rather than reported as a second charge —
-but only on a purchase that is already paid, so an unknown type on an unpaid one
-is still reported). Any of these being different fails closed (charged, not
-marked paid, reported) rather than open.
+reply with no error code and no transactions is read as an empty day), and **what
+a cancellation (as opposed to a refund) reports** (a money-back type this build
+does not know by name is ignored rather than reported as a second charge — but
+only on a purchase that is already paid, so an unknown type on an unpaid one is
+still reported). Any of these being different fails closed (charged, not marked
+paid, reported) rather than open.
 
 ## Before going live, on each environment
 
