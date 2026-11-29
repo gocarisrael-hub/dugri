@@ -3307,6 +3307,16 @@ function updateTemplateSettings({ root, key, patch }) {
     }
     changed.word_bold = p.word_bold;
   }
+  // WHETHER THE CALIBRATED WORD BOX IS A WALL (generator/config.enforce_word_box
+  // reads this exact name; only a real true turns it on). Off, a card whose
+  // entries wrap may grow down past the box into the free paper; on, every line
+  // stays inside it and the card's size shrinks instead.
+  if ('enforce_word_box' in p) {
+    if (typeof p.enforce_word_box !== 'boolean') {
+      return { error: 'enforce_word_box must be a boolean', httpStatus: 400 };
+    }
+    changed.enforce_word_box = p.enforce_word_box;
+  }
   // THE INK THIS DESIGN'S WORDS PRINT IN, pinned by the owner (generator/
   // config.word_color reads this exact name). The ink is normally DETECTED per
   // word slot, and detection can be wrong without anything noticing: a cream-on-

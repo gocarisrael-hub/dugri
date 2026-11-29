@@ -1022,6 +1022,11 @@
         קופסת המילים <span class="tagx all">כל הקלפים</span>
       </h2>
       <label class="sw"><input type="checkbox" id="wBold" /> להשמין את האותיות</label>
+      <label
+        class="sw"
+        title="כבוי: מילה ארוכה שנשברת לשתי שורות יכולה לרדת מתחת לקופסה, אל הנייר הריק. דלוק: כל השורות נשארות בתוך הקופסה האדומה, ואם הן לא נכנסות — כל המילים בקלף קטנות. גודל מקובע הופך לתקרה."
+        ><input type="checkbox" id="wBox" /> לא לצאת מהקופסה</label
+      >
 
       <input type="checkbox" id="wFit" checked hidden />
       <p class="hint" id="wPinWhy" hidden>
@@ -1686,6 +1691,7 @@
     // fields at all (pull.py: "it is a summary… it carries no fonts"), so these
     // travel in the deployed image and this IS the live answer.
     $('wBold').checked = !!LIVE.word_bold;
+    $('wBox').checked = LIVE.enforce_word_box === true;
     $('tAlign').value = TS.align || 'center';
     $('enMode').value = 'scale';
     // ALWAYS her own words. The template's lines are what the generator already
@@ -1860,6 +1866,9 @@
   const _ROOM = new Map();
   function cardRoom(key) {
     const band = S.band;
+    // THE BOX AS A WALL (enforce_word_box): the press then takes its room from
+    // the calibrated box, not from the paper below it, so the wall must too.
+    if ($('wBox').checked) return [band.y0 * CH, band.y1 * CH];
     const ck = key + '|' + r4(band.y0) + '|' + r4(band.y1) + '|' + r4(band.x0) + '|' + r4(band.x1);
     if (_ROOM.has(ck)) return _ROOM.get(ck);
     const d = INK[key];
@@ -2456,7 +2465,9 @@
           }
         }
       }
-      if (rows && live.length === 1) {
+      // Inside an enforced box a lone entry is pinned to its first line and held
+      // by the box above (room), as the press does, not grown both ways.
+      if (rows && live.length === 1 && !$('wBox').checked) {
         // A lone entry has no neighbours to be held by — only the strip the design
         // drew for it. At a fixed pitch half its run is absolute; only the ink scales.
         const i = live[0],
@@ -2476,6 +2487,25 @@
             }
           });
         }
+      }
+      if (band && $('wBox').checked) {
+        // THE BOX AS A WALL, measured the way drawWords lays the block out: the
+        // first line's ink on the box top, every entry one band step below the
+        // last and a continuation `wrapped lines` of one. The terms above solve
+        // a tighter pitch than the one drawn, which only ever showed once the
+        // floor was the box rather than the frame.
+        const step = pitchUnits();
+        const run =
+          (live.length - 1) * step + (flat.length - live.length) * step * +$('wTight').value;
+        const ink = inkReach(flat[0])[0] + inkReach(flat[flat.length - 1])[1];
+        if (ink > 0) {
+          const v = (band[1] - band[0] - run) / ink;
+          if (v < size) {
+            size = v;
+            why = 'height';
+          }
+        }
+        if (size <= 0) return; // this wrapping does not fit in the box at all
       }
       const total = combo.reduce((a, b) => a + b, 0);
       if (best === null || size > best.size || (size === best.size && total < best.total))
@@ -4253,6 +4283,7 @@
       title_font: LIVE.title_font,
       title_font_alt: LIVE.title_font_alt,
       word_bold: $('wBold').checked,
+      enforce_word_box: $('wBox').checked,
       word_pitch: r2(pitchUnits()),
       word_lead: r2(+$('wPitch').value) /* the gap as a multiple of the size */,
       word_wrap_pitch: r2(+$('wTight').value),
@@ -4646,6 +4677,7 @@
       setR('wPin', P.word_size);
     }
     if (typeof P.word_bold === 'boolean') $('wBold').checked = P.word_bold;
+    if (typeof P.enforce_word_box === 'boolean') $('wBox').checked = P.enforce_word_box;
     if (P.word_wrap_pitch) setR('wTight', P.word_wrap_pitch);
     // BOTH HALVES OF THE SAME NUMBER. A preset carries the rhythm absolutely
     // (word_pitch) and the ratio it was set at (word_lead). Applying one without
@@ -4932,6 +4964,7 @@
     'word_pitch',
     'word_size',
     'word_bold',
+    'enforce_word_box',
     'word_alt_scale',
     'title_style',
     'card_slots',

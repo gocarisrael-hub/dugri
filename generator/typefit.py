@@ -62,6 +62,7 @@ def typefit(theme, words, overrides=None, title_lines=None):
         slots, list(words)[: len(slots)], font, 200, cell=cell,
         word_size=cfg.get("word_size"),
         max_size=config.type_ceiling(cfg, "word_max_he"),
+        enforce_box=config.enforce_word_box(cfg),
     )
     live = [l for l in layouts if l]
     out = {

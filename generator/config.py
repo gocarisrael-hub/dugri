@@ -138,7 +138,8 @@ _PREVIEW_OVERRIDES = {}
 # eight backs each carry the title in their own place — so it overrides for the
 # same reason ``back`` does. Also pure geometry and paints, keyed by card number;
 # it selects no artwork, so it cannot repoint the theme either.
-_OVERRIDABLE = ("title_style", "board", "back", "backs", "word_size", "card_slots")
+_OVERRIDABLE = ("title_style", "board", "back", "backs", "word_size", "card_slots",
+                "enforce_word_box")
 
 # Marker merged into an overridden cfg so ``ensure_calibrated`` lets the preview
 # through. In-memory only — overrides are never written back to themes.json.
@@ -842,6 +843,20 @@ def _box_from_frac(frac, cell):
     w, h = x1 - x0, y1 - y0
     return {"x0": x0 + frac["x0"] * w, "y0": y0 + frac["y0"] * h,
             "x1": x0 + frac["x1"] * w, "y1": y0 + frac["y1"] * h}
+
+
+def enforce_word_box(cfg):
+    """Whether this design holds its words INSIDE the calibrated word box.
+
+    Off (absent) is today's renderer: a card whose entries wrap may grow DOWN
+    past the box into the free paper above the printed frame (``room_bottom``).
+    On, the box — top of the first word slot to the bottom of the last — is the
+    whole vertical envelope: an entry may still wrap, but only while every line
+    stays inside it, and otherwise the card's one size shrinks. A pinned
+    ``word_size`` is then a ceiling the card may go under. Only a real ``True``
+    turns it on.
+    """
+    return cfg.get("enforce_word_box") is True
 
 
 def word_bold_w(cfg, default):

@@ -2454,7 +2454,9 @@ def _room_cap(centers, n_lines, lead, flat, font, ref, room):
     preference the pitch keeps whenever the paper allows it, so it can never be the
     thing that decides how large the card may set (see ``_grid_pitch``).
     """
-    if not room or not flat or not centers or len(centers) < 2:
+    # One centre only ever arrives with a room from an enforced word box
+    # (``_word_layouts``); the default renderer gives a lone entry none.
+    if not room or not flat or not centers:
         return float("inf")
     top_bound, bottom_bound = room
     first = min(centers)
@@ -2839,7 +2841,10 @@ def _fit_card(cands, centers, uniform, font=None, ref=None,
         else:
             size = min(size, _grid_cap(live_c, counts, flat, lead, font, ref,
                                        vbounds))
-        if rows and len(live) == 1 and font is not None and ref is not None:
+        # A lone entry that HAS a room (an enforced word box) is pinned to its
+        # first line and bound by that room above, the same as a card of four.
+        if (rows and len(live) == 1 and not room and font is not None
+                and ref is not None):
             # A lone entry sits on its own calibrated centre (there is no span to
             # anchor to and nothing to be spaced from), so its block grows both
             # ways from there — and the strip the design drew for it is the only
@@ -3254,10 +3259,34 @@ def _uniform_size(slots, word_size=None, max_size=None):
     return uniform
 
 
+# THE WORD BOX AS A WALL (``enforce_word_box``). The default renderer treats the
+# calibrated box as a record of where four one-word origin entries sat, and lets
+# a wrapped card grow down past it into empty paper (see WHERE THE ENVELOPE COMES
+# FROM). A design may opt out of that: on yael-inbar the paper under the box is
+# part of the artwork's composition, and the fourth entry landing below the red
+# box read as a fault. With the switch on, the box is the envelope — wrap while
+# the lines fit inside it, shrink the whole card when they do not.
+def _word_box(slots):
+    """``(top, bottom)`` of the calibrated word box: the first slot's top to the
+    last slot's bottom, over EVERY slot (an empty one is still the design's)."""
+    if not slots:
+        return None
+    return (min(s["y0"] for s in slots), max(s["y1"] for s in slots))
+
+
+def _box_room(slots, room):
+    """``room`` (the lowest y a line's ink may reach) cut to the word box."""
+    box = _word_box(slots)
+    if not box:
+        return room
+    return box[1] if room is None else min(room, box[1])
+
+
 def _word_layouts(slots, words, font, ref, cell=None, word_size=None,
                   safe=_CELL_SAFE, room_bottom=None, bold_w=0.0,
                   obstacles=None, title_box=None, even_lines=False,
-                  deck_pitch=None, max_size=None, wrap_pitch=None, ltr=False):
+                  deck_pitch=None, max_size=None, wrap_pitch=None, ltr=False,
+                  enforce_box=False):
     """Per-slot ``(size, [lines])`` for a card's words, or None for an empty slot.
 
     ``ltr`` is a left-to-right card (``words_read_ltr``), handed in with its
@@ -3296,9 +3325,18 @@ def _word_layouts(slots, words, font, ref, cell=None, word_size=None,
     lets a card that has to wrap grow DOWNWARD into paper that is already empty
     rather than compressing its pitch; without it the calibrated span is the
     envelope, as before.
+
+    ``enforce_box`` (the design's ``enforce_word_box``) makes the CALIBRATED
+    word box the envelope instead: top of the first slot to the bottom of the
+    last (see ``_box_room``). The same fit runs, with the room and the safe
+    bounds cut to that box, so a wrap that would grow past it is paid for in the
+    card's size rather than in paper; ``word_size`` stays the ceiling.
     """
     if not slots:
         return [None] * len(slots)
+    box = _word_box(slots) if enforce_box else None
+    if box:
+        room_bottom = _box_room(slots, room_bottom)
     uniform = _uniform_size(slots, word_size=word_size, max_size=max_size)
     floor = cell[0] + (cell[2] - cell[0]) * safe if cell else None
     # A synthetic-bold word is WIDER than the advance the fit measures: the
@@ -3312,6 +3350,9 @@ def _word_layouts(slots, words, font, ref, cell=None, word_size=None,
     centers = [(s["y0"] + s["y1"]) / 2 for s in slots]
     vbounds = ((cell[1] + (cell[3] - cell[1]) * safe,
                 cell[3] - (cell[3] - cell[1]) * safe) if cell else None)
+    if box:
+        vbounds = ((max(vbounds[0], box[0]), min(vbounds[1], box[1]))
+                   if vbounds else box)
     # THE ROW each entry owns: its centre plus and minus half the way to the
     # nearest neighbouring slot, held inside the card's safe area and above the
     # printed frame's clear air. It answers both halves of the icon question —
@@ -3361,8 +3402,14 @@ def _word_layouts(slots, words, font, ref, cell=None, word_size=None,
         says the scan found something that is not the frame the words sit in, and
         the calibrated span is the safer answer.
         """
-        if not (vbounds and room_bottom is not None and len(live_c) > 1
-                and max(live_c) > min(live_c) and room_bottom > max(live_c)):
+        # Inside an enforced box a LONE entry gets a room too: centred on slot
+        # 1 and growing both ways, its first wrap rose straight out of the top
+        # of the box and the card fell to one line at half the size. Pinned to
+        # its first line like every other card, it wraps down into the slots
+        # below it, which are inside the box and empty.
+        several = len(live_c) > 1 and max(live_c) > min(live_c)
+        if not (vbounds and room_bottom is not None and (several or box)
+                and live_c and room_bottom > max(live_c)):
             return None
         bands = _bands(rows)
         band_right = max(b[1] for b in bands.values())
@@ -4975,12 +5022,16 @@ def _words_overlay(slots, words, cfg, word_font, cell, room=None,
     # order_by_room. The packer chooses which entries share a card; only here is
     # it known which front they are printed on, and therefore which of the four
     # rows an icon has taken a bite out of.
+    enforce = config.enforce_word_box(cfg)
+    if enforce:
+        room = _box_room(slots, room)
     words = order_by_room(slots, words, face, cell=cell, obstacles=obstacles,
                           safe=_CARD_SAFE, room_bottom=room)
     layouts = _word_layouts(slots, words, face, face.ref, cell=cell,
                             word_size=cfg.get("word_size"), safe=_CARD_SAFE,
                             room_bottom=room, bold_w=bold_w,
                             obstacles=obstacles, title_box=title_box,
+                            enforce_box=enforce,
                             # THE DECK'S RHYTHM applies to the CARD templates only
                             # — see design_pitch. A v1 sheet card has no paper
                             # below its last line to put an extra line into (eight
@@ -5083,7 +5134,8 @@ def card_pitch_need(theme, recipe, words, front_index=None, word_font=None,
                          room_bottom=room, bold_w=config.word_bold_w(cfg, _WORD_BOLD_W),
                          obstacles=icons, even_lines=False,
                          max_size=config.type_ceiling(cfg, "word_max_he"),
-                         wrap_pitch=config.word_wrap_pitch(cfg), ltr=ltr)
+                         wrap_pitch=config.word_wrap_pitch(cfg), ltr=ltr,
+                         enforce_box=config.enforce_word_box(cfg))
     live = [l for l in free if l]
     if not live or all(len(l.lines) == 1 for l in live):
         return None                      # nothing wraps: the design's own spacing stands
@@ -5717,7 +5769,8 @@ def build_page(theme, clean_svg, words_by_card, title_lines, word_font=None):
                                 bold_w=bold_w, obstacles=icons,
                                 room_bottom=room,
                                 max_size=config.type_ceiling(cfg, "word_max_he"),
-                                wrap_pitch=config.word_wrap_pitch(cfg))
+                                wrap_pitch=config.word_wrap_pitch(cfg),
+                                enforce_box=config.enforce_word_box(cfg))
         # The sheet card sets on the same grid as every other card: one right
         # anchor, one digit column, and the centres the grid put the lines on.
         x_right = _card_right_edge(card_words, cell)
