@@ -119,4 +119,20 @@ describe('enforce_word_box in the bench', () => {
     const fn = html.match(/function cardRoom\(key\) \{([\s\S]*?)\n {2}\}/)[1];
     expect(fn).toMatch(/\$\('wBox'\)\.checked\) return \[band\.y0 \* CH, band\.y1 \* CH\]/);
   });
+
+  // #782: inside the box the press lets the rhythm give for a wrap that sets
+  // larger. The bench must make the same choice and DRAW it the same way, or
+  // the wall shows one-liners where the paper wraps.
+  it('takes a free-pitch answer only when it wraps and sets larger', () => {
+    const fn = html.match(/function fitCard\(([\s\S]*?)\n {2}\}\n/)[1];
+    expect(fn).toContain('let bestF = null;');
+    expect(fn).toMatch(
+      /if \(bestF && \(best === null \|\| \(bestF\.total > live\.length && bestF\.size > best\.size\)\)\)\s*return bestF;/
+    );
+  });
+
+  it('draws a free-pitch card at one pitch for every line', () => {
+    expect(html).toContain('y += fit.free ? fit.freePitch : fit.step * (j ? tight : 1);');
+    expect(html).toContain('free: !!(solved && solved.free),');
+  });
 });
