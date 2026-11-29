@@ -99,7 +99,9 @@ wall wraps where the paper does.
 With the switch on, the bench's "what the press says" (`generator/typefit.py`)
 answers from the real card path (`render_page.card_word_layouts`, the same
 preparation and fit as `card_overlay`, at the rhythm `build.deck_pitch_for`
-picks), so a mismatch there is the bench's own copy of the fit drifting.
+picks), and the wall draws that answer: every front's size, line breaks and
+line positions as the press sets them. The bench's own fit is only the instant
+picture while a knob moves, until the answer for the new state arrives.
 Absent or `false` renders exactly as before. The bench's own fit honours the
 switch too, measured against the lines as it draws them.
 

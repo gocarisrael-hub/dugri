@@ -127,7 +127,9 @@ describe('Hebrew', () => {
 
 describe('the readouts that answer "why is the type this size"', () => {
   it('names the edge that is holding it, in Hebrew', () => {
-    expect(html).toContain("const HOLD = { width: 'הרוחב', height: 'הגובה', ceiling: 'התקרה' }");
+    expect(html).toContain(
+      "const HOLD = { width: 'הרוחב', height: 'הגובה', ceiling: 'התקרה', press: 'הדפוס' }"
+    );
     expect(html).toContain('הגובה של הקופסה מחזיק את הגודל');
     expect(html).toContain('הרוחב של הקופסה מחזיק את הגודל');
     expect(html).toContain('התקרה מחזיקה את הגודל');
