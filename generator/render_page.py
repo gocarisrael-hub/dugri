@@ -1141,7 +1141,20 @@ def deck_slots(theme, slots, cell):
 
 
 def _card_left_edge(slots, cell):
-    """ONE left line for every entry on a card — the mirror of its right anchor.
+    """ONE left line for every entry on a card: the stated box's left edge, or
+    else the mirror of its right anchor.
+
+    A DESIGN THAT STATES ITS WORD BOX (``card_slots``, the red box the owner
+    draws in the bench) wraps at that box's left edge, ``min(x0)`` over its
+    slots: "the words should continue until hitting the red line". The bench
+    draws lines out to that edge, so a press that wrapped at the mirror instead
+    printed two lines where the editor showed one (yael-inbar: box from 0.14,
+    mirror at about 0.22). The trim-safe floor in ``row_bounds`` still holds it
+    off the paper. Slots from the box carry ``stated`` (``config.card_word_boxes``),
+    which a mirror for a left-to-right card keeps, so the reflected box edge is
+    the line there too.
+
+    Everything below is the rule for a design with NO stated box.
 
     THE OWNER'S RULE, in her words: *all text boxes are aligned to the same
     invisible left line*. Every card in the shop is drawn that way, and until now
@@ -1163,7 +1176,7 @@ def _card_left_edge(slots, cell):
     the right edge, so its mirror is at least that far off the left one.
     """
     right = _card_right_edge(slots, cell)
-    if not cell:
+    if not cell or all(s.get("stated") for s in slots):
         return min(s["x0"] for s in slots)
     left = cell[0] + (cell[2] - right)
     return min(left, right - _MIN_BAND * (cell[2] - cell[0]))

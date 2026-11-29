@@ -1043,6 +1043,9 @@ def card_word_boxes(cfg, recipe, cell):
         box = _box_from_frac(frac, cell)
         was = detected[i] if i < len(detected) else None
         box["color"] = (was or {}).get("color") or _default_ink(cfg)
+        # The owner DREW this box (the bench's red box): its left edge is the
+        # line the words wrap at (render_page._card_left_edge).
+        box["stated"] = True
         out.append(box)
     return out
 

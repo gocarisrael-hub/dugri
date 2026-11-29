@@ -73,7 +73,11 @@ no-op on artwork that was never de-duplicated.
 ## Words that wrap, and the word box
 
 One size per card, wrap first, shrink second (`_word_layouts` / `_fit_card` in
-`generator/render_page.py`). The first line is pinned to the first calibrated
+`generator/render_page.py`). Lines are anchored at the box's right edge and wrap
+at its left line (`_card_left_edge`): for a design that states its box
+(`card_slots`, drawn in the bench) that is the box's own left edge, as the bench
+draws it; a design with no stated box wraps at the mirror of its right anchor.
+Either way the trim-safe margin is a floor. The first line is pinned to the first calibrated
 slot, every line steps by one pitch, and a card that wraps pays for the extra
 lines in paper: by default it may grow DOWN past the calibrated word box (the red
 box in `admin-bench.html`) to `room_bottom`, the printed frame's interior less
