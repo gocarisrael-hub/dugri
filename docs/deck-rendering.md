@@ -96,6 +96,10 @@ The rhythm is given up only when a wrap at a free pitch (one pitch for every
 line, scaled with the size) sets larger than the rhythm allows.
 The bench makes the same choice and draws such a card at that one pitch, so its
 wall wraps where the paper does.
+With the switch on, the bench's "what the press says" (`generator/typefit.py`)
+answers from the real card path (`render_page.card_word_layouts`, the same
+preparation and fit as `card_overlay`, at the rhythm `build.deck_pitch_for`
+picks), so a mismatch there is the bench's own copy of the fit drifting.
 Absent or `false` renders exactly as before. The bench's own fit honours the
 switch too, measured against the lines as it draws them.
 

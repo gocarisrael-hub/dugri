@@ -5042,6 +5042,59 @@ def _words_overlay(slots, words, cfg, word_font, cell, room=None,
     """
     if not slots:
         return ""
+    slots, obstacles, axis, face, bold_w, words, layouts = _card_word_fit(
+        slots, words, cfg, word_font, cell, room=room, obstacles=obstacles,
+        word_font_alt=word_font_alt, title_box=title_box,
+        deck_pitch=deck_pitch, ltr=ltr)
+    # One anchor and one digit column for the whole card, so the four numbers sit
+    # in a column and the four words start at the same x. Both must match what
+    # _word_layouts fitted against, or the render would overflow the band it was
+    # measured for.
+    x_right = _card_right_edge(slots, cell)
+    if ltr:
+        x_right = axis - x_right      # the mirrored anchor, read back: x_left
+    advance = _marker_advance(face.primary, len(slots))
+    blanks = _blank_lines(slots, layouts, cfg) if blank_markers else {}
+    alt_scale = config.word_alt_scale(cfg, _WORD_ALT_SCALE)
+    out = []
+    for wi, slot in enumerate(slots):
+        if layouts[wi] is None:
+            if wi not in blanks:
+                continue
+            b_size, b_center, b_lead = blanks[wi]
+            # The marker alone: one empty line, so the pitch never applies and
+            # the digit column and its size are the card's own.
+            out.append(word_lines(x_right, b_center, b_size, slot["color"],
+                                  wi + 1, [""], word_font, lead=b_lead,
+                                  marker_advance=advance, bold_w=bold_w,
+                                  alt_font_path=word_font_alt,
+                                  alt_scale=latin_scale(cfg, b_size, alt_scale),
+                                  ltr=ltr))
+            continue
+        lay = layouts[wi]
+        # The card's own grid centre — one pitch for every gap on the card.
+        center = lay.center if lay.center is not None else (slot["y0"] + slot["y1"]) / 2
+        out.append(word_lines(x_right, center, lay.size, slot["color"],
+                              wi + 1, lay.lines, word_font, lead=lay.lead,
+                              marker_advance=advance, bold_w=bold_w,
+                              alt_font_path=word_font_alt,
+                              # per CARD, because the ceiling bites at the size
+                              # this card actually set, not the deck's ratio
+                              alt_scale=latin_scale(cfg, lay.size, alt_scale),
+                              ltr=ltr))
+    return "".join(out)
+
+
+def _card_word_fit(slots, words, cfg, word_font, cell, room=None,
+                   obstacles=None, word_font_alt=None, title_box=None,
+                   deck_pitch=None, ltr=False):
+    """The FIT half of ``_words_overlay``: ``(slots, obstacles, axis, face,
+    bold_w, words, layouts)``, the geometry mirrored for a left-to-right card
+    and the words in the rows ``order_by_room`` gave them.
+
+    Shared with ``card_word_layouts`` so the bench's "what the press says"
+    (generator/typefit.py) runs this exact code rather than a copy of it.
+    """
     axis = _mirror_axis(slots, cell) if ltr else None
     if ltr:
         slots, obstacles = _mirrored(slots, obstacles, axis)
@@ -5077,42 +5130,7 @@ def _words_overlay(slots, words, cfg, word_font, cell, room=None,
                             max_size=config.type_ceiling(cfg, "word_max_he"),
                             wrap_pitch=config.word_wrap_pitch(cfg),
                             ltr=ltr)
-    # One anchor and one digit column for the whole card, so the four numbers sit
-    # in a column and the four words start at the same x. Both must match what
-    # _word_layouts fitted against, or the render would overflow the band it was
-    # measured for.
-    x_right = _card_right_edge(slots, cell)
-    if ltr:
-        x_right = axis - x_right      # the mirrored anchor, read back: x_left
-    advance = _marker_advance(face.primary, len(slots))
-    blanks = _blank_lines(slots, layouts, cfg) if blank_markers else {}
-    out = []
-    for wi, slot in enumerate(slots):
-        if layouts[wi] is None:
-            if wi not in blanks:
-                continue
-            b_size, b_center, b_lead = blanks[wi]
-            # The marker alone: one empty line, so the pitch never applies and
-            # the digit column and its size are the card's own.
-            out.append(word_lines(x_right, b_center, b_size, slot["color"],
-                                  wi + 1, [""], word_font, lead=b_lead,
-                                  marker_advance=advance, bold_w=bold_w,
-                                  alt_font_path=word_font_alt,
-                                  alt_scale=latin_scale(cfg, b_size, alt_scale),
-                                  ltr=ltr))
-            continue
-        lay = layouts[wi]
-        # The card's own grid centre — one pitch for every gap on the card.
-        center = lay.center if lay.center is not None else (slot["y0"] + slot["y1"]) / 2
-        out.append(word_lines(x_right, center, lay.size, slot["color"],
-                              wi + 1, lay.lines, word_font, lead=lay.lead,
-                              marker_advance=advance, bold_w=bold_w,
-                              alt_font_path=word_font_alt,
-                              # per CARD, because the ceiling bites at the size
-                              # this card actually set, not the deck's ratio
-                              alt_scale=latin_scale(cfg, lay.size, alt_scale),
-                              ltr=ltr))
-    return "".join(out)
+    return slots, obstacles, axis, face, bold_w, words, layouts
 
 
 # ---- v2: one portrait card per page ---------------------------------------
@@ -5206,27 +5224,10 @@ def card_overlay(theme, recipe, words, title_lines, front_index=None,
     """
     if kind == "photo":
         return ""
-    cfg = config.theme(theme)
-    config.ensure_calibrated(cfg)
-    cell = (recipe.get("card") or {}).get("cell") or _recipe_cell(recipe, card_vb)
-    word_font_path = config.resolve_word_font(theme, word_font)
-    word_alt_path = word_font_alt(theme, word_font)
+    (cfg, cell, word_font_path, word_alt_path, room, icons, word_boxes, tboxes,
+     title_span) = _card_word_inputs(theme, recipe, title_lines, front_index,
+                                     word_font, card_vb, card_svg)
     title_font_path = title_font_for(theme, title_lines, cfg)
-    safe_bottom = cell[3] - (cell[3] - cell[1]) * _CARD_SAFE if cell else None
-    room = (room_bottom(theme, front_index, card_svg, cell, safe_bottom)
-            if card_svg and cell else None)
-    icons = (card_obstacle_rects(theme, front_index, card_svg, cell)
-             if card_svg and cell else None)
-    word_boxes = deck_slots(theme, config.card_word_boxes(cfg, recipe, cell), cell)
-    tboxes = config.card_title_boxes(cfg, recipe, front_index, cell)
-    # The title's own strip of card, nudged exactly as the title itself will be,
-    # so the words are held off the place the name actually prints.
-    title_span = None
-    if tboxes and title_lines:
-        union = {"x0": min(b["x0"] for b in tboxes), "y0": min(b["y0"] for b in tboxes),
-                 "x1": max(b["x1"] for b in tboxes), "y1": max(b["y1"] for b in tboxes)}
-        union = _nudge_title_box(union, cell, config.front_offset(cfg, front_index))
-        title_span = (union["y0"], union["y1"])
     return (_title_overlay(tboxes,
                            title_lines, cfg, title_font_path, cell,
                            offset=config.front_offset(cfg, front_index),
@@ -5243,6 +5244,53 @@ def card_overlay(theme, recipe, words, title_lines, front_index=None,
                              deck_pitch=deck_pitch,
                              blank_markers=blank_markers,
                              ltr=words_read_ltr(words) if ltr is None else ltr))
+
+
+def _card_word_inputs(theme, recipe, title_lines, front_index, word_font,
+                      card_vb, card_svg):
+    """Everything ``card_overlay`` reads off the theme and the artwork before it
+    fits the words: ``(cfg, cell, word_font_path, word_alt_path, room, icons,
+    word_boxes, title_boxes, title_span)``. Shared with ``card_word_layouts``."""
+    cfg = config.theme(theme)
+    config.ensure_calibrated(cfg)
+    cell = (recipe.get("card") or {}).get("cell") or _recipe_cell(recipe, card_vb)
+    word_font_path = config.resolve_word_font(theme, word_font)
+    word_alt_path = word_font_alt(theme, word_font)
+    safe_bottom = cell[3] - (cell[3] - cell[1]) * _CARD_SAFE if cell else None
+    room = (room_bottom(theme, front_index, card_svg, cell, safe_bottom)
+            if card_svg and cell else None)
+    icons = (card_obstacle_rects(theme, front_index, card_svg, cell)
+             if card_svg and cell else None)
+    word_boxes = deck_slots(theme, config.card_word_boxes(cfg, recipe, cell), cell)
+    tboxes = config.card_title_boxes(cfg, recipe, front_index, cell)
+    # The title's own strip of card, nudged exactly as the title itself will be,
+    # so the words are held off the place the name actually prints.
+    title_span = None
+    if tboxes and title_lines:
+        union = {"x0": min(b["x0"] for b in tboxes), "y0": min(b["y0"] for b in tboxes),
+                 "x1": max(b["x1"] for b in tboxes), "y1": max(b["y1"] for b in tboxes)}
+        union = _nudge_title_box(union, cell, config.front_offset(cfg, front_index))
+        title_span = (union["y0"], union["y1"])
+    return (cfg, cell, word_font_path, word_alt_path, room, icons, word_boxes,
+            tboxes, title_span)
+
+
+def card_word_layouts(theme, recipe, words, title_lines=None, front_index=None,
+                      word_font=None, card_vb=None, card_svg=None,
+                      deck_pitch=None, ltr=None):
+    """The ``Layout`` per word slot that ``card_overlay`` would print, in slot
+    order (None for an empty slot), from the same preparation and the same fit.
+    What the bench's "the press says" reads (generator/typefit.py)."""
+    (cfg, cell, word_font_path, word_alt_path, room, icons, word_boxes, _tb,
+     title_span) = _card_word_inputs(theme, recipe, title_lines, front_index,
+                                      word_font, card_vb, card_svg)
+    if not word_boxes:
+        return []
+    return _card_word_fit(word_boxes, words, cfg, word_font_path, cell,
+                          room=room, obstacles=icons,
+                          word_font_alt=word_alt_path, title_box=title_span,
+                          deck_pitch=deck_pitch,
+                          ltr=words_read_ltr(words) if ltr is None else ltr)[6]
 
 
 def back_overlay(theme, recipe, title_lines, card_vb=None, back_index=None):

@@ -162,6 +162,19 @@ def set_preview_overrides(name, overrides):
     _PREVIEW_OVERRIDES[name] = picked
 
 
+def set_typefit_overrides(name, overrides):
+    """Install the bench's WHOLE unsaved blob as theme ``name`` (in memory).
+
+    For generator/typefit.py only, which runs as its own short-lived process per
+    question: it asks the real card path what it would print with knobs the
+    owner has not saved, and every function on that path reads the theme
+    through ``theme()``. Unlike ``set_preview_overrides`` nothing is filtered,
+    because the question is about all of them.
+    """
+    if overrides:
+        _PREVIEW_OVERRIDES[name] = {**overrides, _PREVIEW_MARK: True}
+
+
 def clear_preview_overrides():
     """Drop every installed preview override (used by tests)."""
     _PREVIEW_OVERRIDES.clear()
