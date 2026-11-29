@@ -5257,23 +5257,23 @@ function tranzilaPurchasePaid(match) {
 // minted in the OTHER environment is neither settled nor reported here. A row
 // with no session token at all (an old or manual charge in My Tranzila, or a
 // misconfigured token field) is reported by production only.
-// Money going back to the buyer. A refund of a paid order carries its token too,
-// and is nothing to report.
-const TRANZILA_REFUND_TYPES = new Set(['CREDIT', 'CANCEL', 'REFUTE', 'REVERSAL']);
+// Money going back to the buyer (tranzila.isRefund: on the real terminal an EMPTY
+// txn_type with tranmode "C<index>") is nothing to report, whether or not it
+// carries an order's token: no money was taken.
 // The types a row can be and still be money the buyer meant to pay us: a real
 // charge, or an attempt that took none (a hold or a card check — what a buyer who
 // edits the iframe URL produces, and the one thing an unsettled row must still
 // report). A type outside this set is money going the other way under a name this
-// list does not know, so it is NOT reported as a suspected second charge: the
-// real strings are confirmed in the staging test (server/TRANZILA.md). A row with
-// no type at all stays reportable — an unreadable charge on our own token is
+// list does not know, so it is NOT reported as a suspected second charge. A row
+// with no type at all stays reportable (unless it is the real refund shape, which
+// returned above) — an unreadable charge on our own token is
 // exactly what the owner should see.
 const TRANZILA_CHARGE_ATTEMPT_TYPES = new Set(['DEBIT', 'FORCE', 'VERIFY', 'J5', 'J2']);
 
 function decideTranzilaRow(tx) {
   if (tx.responseCode !== tranzila.SUCCESS_CODE) return { outcome: 'ignored' };
   if (db.isTransactionUsed(tranzila.NAME, tx.index)) return { outcome: 'used' };
-  if (TRANZILA_REFUND_TYPES.has(tx.txnType)) return { outcome: 'ignored' };
+  if (tranzila.isRefund(tx)) return { outcome: 'ignored' };
   const env = tranzila.envTag();
   const tokens = tranzila.sessionTokenValues(tx.raw);
   const mine = tokens.filter((t) => tranzila.tokenEnv(t) === env);
@@ -5347,12 +5347,12 @@ function decideTranzilaRow(tx) {
     !TRANZILA_CHARGE_ATTEMPT_TYPES.has(tx.txnType) &&
     // ONLY when every purchase this row could belong to is ALREADY PAID. An
     // unknown type on an UNPAID purchase is the dangerous shape: verifyTransaction
-    // settles 'DEBIT' alone, and the exact string a normal iframe charge reports
-    // is unconfirmed until the staging test. If it turns out to be anything else,
-    // the row fails verification and would be swallowed here — the buyer charged,
+    // settles 'DEBIT' alone (the string production charges report, 2026-11-03).
+    // Should Tranzila ever report a charge under another string, the row fails
+    // verification and would be swallowed here — the buyer charged,
     // the order unpaid, nobody told, on EVERY payment. It falls through to the
     // 'unverified' alert instead, which is the fail-closed promise TRANZILA.md
-    // makes. A real refund carries a paid order's token, so it is still ignored.
+    // makes.
     matches.every(tranzilaPurchasePaid)
   ) {
     // Our token, approved, but a type this build does not know as a charge: most
@@ -5385,9 +5385,8 @@ function decideTranzilaRow(tx) {
   }
   // Money that may have moved with nothing here to match it against, so it is
   // reported whatever its type — NOT only a `DEBIT`. verifyTransaction settles
-  // DEBIT alone, but the string a normal iframe charge reports is unconfirmed
-  // until the staging test, so a row typed anything else, or typed nothing, is
-  // exactly the one nobody can account for. Every refund type already returned at
+  // DEBIT alone, so a row typed anything else, or typed nothing, is exactly the
+  // one nobody can account for. Every refund already returned at
   // the top of this function, so there is no money-going-back test to repeat
   // here; production is the only condition left. Keep that early return if these
   // branches are ever edited — it is what makes this safe.

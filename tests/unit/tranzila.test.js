@@ -245,6 +245,27 @@ describe('environment-tagged session tokens', () => {
   });
 });
 
+// Rows are normalized first (txn_type '' -> null, tranmode upper-cased), so these
+// are the shapes the sweep actually sees.
+describe('isRefund', () => {
+  it('knows the refund the terminal really reports: no type, tranmode C<index>', () => {
+    expect(tz.isRefund({ txnType: null, tranmode: 'C123456' })).toBe(true);
+  });
+  it('knows the documented money-back names', () => {
+    for (const t of ['CREDIT', 'CANCEL', 'REFUTE', 'REVERSAL']) {
+      expect(tz.isRefund({ txnType: t, tranmode: 'A' })).toBe(true);
+    }
+  });
+  it('is not a charge, a hold, a bare C, or a C mode under another type', () => {
+    expect(tz.isRefund({ txnType: 'DEBIT', tranmode: 'A' })).toBe(false);
+    expect(tz.isRefund({ txnType: 'DEBIT', tranmode: 'C123' })).toBe(false);
+    expect(tz.isRefund({ txnType: 'J5', tranmode: 'V' })).toBe(false);
+    expect(tz.isRefund({ txnType: null, tranmode: 'C' })).toBe(false);
+    expect(tz.isRefund({ txnType: null, tranmode: null })).toBe(false);
+    expect(tz.isRefund(null)).toBe(false);
+  });
+});
+
 describe('verifyTransaction (fail-closed)', () => {
   const tx = (over) => ({
     index: '1696',

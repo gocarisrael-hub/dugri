@@ -10,7 +10,7 @@ import fs from 'node:fs';
 //   • a report that answers 200 with an error body is a failed sweep;
 //   • a charge from a pay window opened before the order changed does not pay it;
 //   • a charge whose collection no longer exists is reported;
-//   • a refund carrying a paid order's token is not reported;
+//   • a refund (the real terminal shape, or a documented name) is not reported;
 //   • alerts are delivered per message and use the hourly cap only when sent;
 //   • only an open pay window's notify asks for a sweep.
 // Tests share one server and run in order.
@@ -321,6 +321,68 @@ describe('a refund of a paid order', () => {
       expect(alert).not.toHaveBeenCalled();
     } finally {
       alert.mockRestore();
+    }
+  });
+
+  // What a refund REALLY looks like on the terminal (production rows, 2026-11-03):
+  // no txn_type at all and tranmode "C<index of the charge>". Before this was
+  // known, such a row on a paid order fell through to the "carries a session
+  // token but did not settle" alert, so every refund she made told her a second
+  // charge needed checking. Alerts are configured here, so silence is real.
+  it('nor is a refund in the shape the terminal really reports', async () => {
+    const cfg = vi.spyOn(notify, 'isConfigured').mockReturnValue(true);
+    const alert = vi.spyOn(notify, 'sendSystemAlert').mockResolvedValue(true);
+    try {
+      const c = db.createCollection('זיכוי אמיתי');
+      const s = await openPayment(c);
+      const paid = charge(s.token, 79);
+      await app.tranzilaSweeper.sweep();
+      expect(db.getCollection(c.id).order.paid).toBe(true);
+      expect(alert).not.toHaveBeenCalled();
+
+      charge(s.token, 79, { txn_type: '', tranmode: 'C' + paid });
+      charge(s.token, 30, { txn_type: null, tranmode: 'c' + paid });
+      await app.tranzilaSweeper.sweep();
+      expect(alert).not.toHaveBeenCalled();
+    } finally {
+      alert.mockRestore();
+      cfg.mockRestore();
+    }
+  });
+
+  // A refund typed into My Tranzila for a charge made there (B2B) carries no
+  // session token. It used to be reported as an unmatched charge.
+  it('nor is a refund that carries no session token', async () => {
+    const cfg = vi.spyOn(notify, 'isConfigured').mockReturnValue(true);
+    const alert = vi.spyOn(notify, 'sendSystemAlert').mockResolvedValue(true);
+    try {
+      charge(null, 500, { txn_type: '', tranmode: 'C990001' });
+      await app.tranzilaSweeper.sweep();
+      expect(alert).not.toHaveBeenCalled();
+    } finally {
+      alert.mockRestore();
+      cfg.mockRestore();
+    }
+  });
+
+  // The shape is exact: a bare "C" names no charge, so it is not a refund this
+  // build knows and an approved one on our token is still the owner's to look at.
+  it('but a bare C with no charge index is still reported', async () => {
+    const cfg = vi.spyOn(notify, 'isConfigured').mockReturnValue(true);
+    const alert = vi.spyOn(notify, 'sendSystemAlert').mockResolvedValue(true);
+    try {
+      const c = db.createCollection('C בלי מספר');
+      const s = await openPayment(c);
+      charge(s.token, 79);
+      await app.tranzilaSweeper.sweep();
+      expect(db.getCollection(c.id).order.paid).toBe(true);
+
+      const odd = charge(s.token, 79, { txn_type: '', tranmode: 'C' });
+      await app.tranzilaSweeper.sweep();
+      expect(alertText(alert)).toContain(String(odd));
+    } finally {
+      alert.mockRestore();
+      cfg.mockRestore();
     }
   });
 
