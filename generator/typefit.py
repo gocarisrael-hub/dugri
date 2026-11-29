@@ -40,6 +40,7 @@ def _slots(cfg, cell):
             "x1": frac["x1"] * cell[2], "y1": frac["y1"] * cell[3],
         }
         box["color"] = "#000"
+        box["stated"] = True  # card_slots is the owner's box: wrap at its edge
         out.append(box)
     return out
 
