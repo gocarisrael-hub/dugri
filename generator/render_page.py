@@ -3468,11 +3468,29 @@ def _word_layouts(slots, words, font, ref, cell=None, word_size=None,
         # here. Absent, the design's own spacing stands, which is every card that
         # needs no more room than the origin did.
         want = (deck_pitch if deck_pitch else design_pitch(live_c)) if even_lines else 0.0
+        if box and want and len(centers) > 1:
+            want = min(want, (max(centers) - min(centers)) / (len(centers) - 1))
         size, counts, lead = _fit_card(cands, centers, cap, font=font, ref=ref,
                                        vbounds=vbounds, room=room,
                                        count=len(slots), bold_w=bold_w,
                                        rows=rows, pitch=want, wrap_pitch=wrap_pitch,
                                        ltr=ltr)
+        # INSIDE AN ENFORCED BOX THE RHYTHM GIVES TOO. A deck pitch (and a
+        # wrap gap) fixed in card units can be taller than the box allows:
+        # yael-inbar's 27.55 against a box whose own slot step is 24.24 left
+        # 2 units for four one-line entries and set them at 3.28. The owner's
+        # rule is shrink until it fits, not never wrap. The pitch was capped at
+        # the box step BEFORE this fit (the same number on every card of the
+        # design, so the deck still shares one rhythm), and here the rhythm is
+        # given up only for a WRAP that sets larger: one grid pitch for every
+        # line, scaled with the size and opened to the box by ``_grid_pitch``.
+        if box and room and want:
+            f_size, f_counts, f_lead = _fit_card(
+                cands, centers, cap, font=font, ref=ref, vbounds=vbounds,
+                room=room, count=len(slots), bold_w=bold_w, rows=rows,
+                pitch=None, ltr=ltr)
+            if f_size > size and sum(f_counts.values()) > len(f_counts):
+                size, counts, lead, want = f_size, f_counts, f_lead, 0.0
         lines = sum(counts.values())
         # With a card to measure, the pitch floor is the origin's ENTRY spacing (a
         # constant per template) and the ceiling is the paper left below the first

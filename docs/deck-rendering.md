@@ -86,6 +86,10 @@ last: an entry still wraps when every line fits inside it, otherwise the whole
 card's size shrinks. A pinned `word_size` becomes a ceiling the card may go
 under. A card holding a single entry is pinned to its first line and wraps down
 into the empty slots, instead of growing both ways out of the top of the box.
+A fixed deck rhythm (`word_pitch`) is capped at the box's own slot step, the
+same number on every card of the design, so the deck still shares one rhythm.
+The rhythm is given up only when a wrap at a free pitch (one pitch for every
+line, scaled with the size) sets larger than the rhythm allows.
 Absent or `false` renders exactly as before. The bench's own fit honours the
 switch too, measured against the lines as it draws them.
 
