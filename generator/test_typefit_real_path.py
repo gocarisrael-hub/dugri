@@ -45,22 +45,23 @@ def _overrides(enforce, **extra):
 
 
 @pytest.mark.parametrize("words", _CASES, ids=["phrase", "long4", "short"])
-def test_on_it_answers_what_card_overlay_prints(words, monkeypatch):
+def test_on_every_front_answers_what_card_overlay_prints(words, monkeypatch):
     import build
     import card_assets
     ov = _overrides(True)
     got = typefit.typefit(_THEME, words, dict(ov))
 
-    # The press, run the way build runs it, with the same knobs as the theme.
+    # The press, run the way build runs a deck of these words on every front.
     config.set_typefit_overrides(_THEME, ov)
     cfg = config.theme(_THEME)
     recipe = config.recipe_or_empty(cfg)
-    front = config.fronts(cfg)[0]
-    svg = card_assets.read_svg(config.card_path(_THEME, front))
     vb = (0, 0, 223.92, 312.0)
-    need = R.card_pitch_need(_THEME, recipe, words, front_index=front,
-                             card_vb=vb, card_svg=svg)
-    pitch = build.deck_pitch_for(cfg, [need] if need else [])
+    svgs = {f: card_assets.read_svg(config.card_path(_THEME, f))
+            for f in config.fronts(cfg)}
+    wants = [n for n in (R.card_pitch_need(_THEME, recipe, words, front_index=f,
+                                           card_vb=vb, card_svg=svg)
+                         for f, svg in svgs.items()) if n]
+    pitch = build.deck_pitch_for(cfg, wants)
     seen = []
     real = R._word_layouts
 
@@ -69,22 +70,34 @@ def test_on_it_answers_what_card_overlay_prints(words, monkeypatch):
         seen.append(out)
         return out
     monkeypatch.setattr(R, "_word_layouts", spy)
-    R.card_overlay(_THEME, recipe, words, ["MAYA"], front_index=front,
-                   card_vb=vb, card_svg=svg, deck_pitch=pitch)
-    printed = seen[-1]
-    live = [l for l in printed if l]
-    assert got["word_size"] == round(max(l.size for l in live), 4)
-    assert got["lines"] == [None if l is None else len(l.lines) for l in printed]
+    assert sorted(got["cards"]) == sorted(str(f) for f in svgs)
+    for f, svg in svgs.items():
+        R.card_overlay(_THEME, recipe, words, ["MAYA"], front_index=f,
+                       card_vb=vb, card_svg=svg, deck_pitch=pitch)
+        printed = seen[-1]
+        answer = got["cards"][str(f)]
+        for slot, lay in zip(answer, printed):
+            if lay is None:
+                assert slot is None
+                continue
+            assert slot["lines"] == list(lay.lines)
+            assert slot["size"] == round(lay.size, 4)
+            assert slot["center"] == round(lay.center, 4)
+            assert slot["lead"] == round(lay.lead, 4)
+    first = got["cards"][str(next(iter(svgs)))]
+    assert got["word_size"] == max(s["size"] for s in first if s)
+    assert got["lines"] == [None if s is None else len(s["lines"]) for s in first]
 
 
 def test_off_it_never_takes_the_card_path(monkeypatch):
     def boom(*a, **kw):
         raise AssertionError("the card path ran with the switch off")
-    monkeypatch.setattr(typefit, "_real_card", boom)
+    monkeypatch.setattr(typefit, "_real_cards", boom)
     monkeypatch.setattr(R, "card_word_layouts", boom)
     for words in _CASES:
         out = typefit.typefit(_THEME, words, _overrides(False))
         assert out["word_size"] > 0
+        assert "cards" not in out
 
 
 def test_the_override_carries_every_knob_and_lets_the_preview_through():

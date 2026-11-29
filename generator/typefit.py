@@ -45,29 +45,45 @@ def _slots(cfg, cell):
     return out
 
 
-def _real_card(theme, words, overrides, title_lines):
-    """``card_word_layouts`` for the first front, as a deck of this one card
-    would print it: the same artwork room, icons, title keep-out, deck rhythm
-    (``build.deck_pitch_for``) and fit as ``card_overlay``. Used when the design
-    holds its words in the box (``enforce_word_box``), whose rules (the box as
-    the room, the rhythm capped to it, the free-pitch wrap) the slot-only fit
-    below does not model."""
+def _real_cards(theme, words, overrides, title_lines):
+    """``{front: layouts}`` for EVERY front, as a deck of these words would
+    print them: the same artwork room, icons, title keep-out and fit as
+    ``card_overlay``, at ONE deck rhythm (``build.deck_pitch_for`` over every
+    front's need, which is how build gathers it). Used when the design holds its
+    words in the box (``enforce_word_box``), whose rules (the box as the room,
+    the rhythm capped to it, the free-pitch wrap) the slot-only fit below does
+    not model. The bench draws its wall from this (one card per front)."""
     import build
     import card_assets
     config.set_typefit_overrides(theme, overrides or {})
     cfg = config.theme(theme)
     recipe = config.recipe_or_empty(cfg)
-    front = config.fronts(cfg)[0]
-    svg = card_assets.read_svg(config.card_path(theme, front))
     vb = cfg.get("card_viewbox") or {"w": 223.92, "h": 312}
     card_vb = (0, 0, float(vb["w"]), float(vb["h"]))
     words = list(words)[: config.CARD_WORD_SLOTS]
-    need = R.card_pitch_need(theme, recipe, words, front_index=front,
-                             card_vb=card_vb, card_svg=svg)
-    pitch = build.deck_pitch_for(cfg, [need] if need else [])
-    return R.card_word_layouts(theme, recipe, words, title_lines=title_lines,
-                               front_index=front, card_vb=card_vb,
-                               card_svg=svg, deck_pitch=pitch)
+    svgs = {f: card_assets.read_svg(config.card_path(theme, f))
+            for f in config.fronts(cfg)}
+    wants = [n for n in (R.card_pitch_need(theme, recipe, words, front_index=f,
+                                           card_vb=card_vb, card_svg=svg)
+                         for f, svg in svgs.items()) if n]
+    pitch = build.deck_pitch_for(cfg, wants)
+    return {f: R.card_word_layouts(theme, recipe, words, title_lines=title_lines,
+                                   front_index=f, card_vb=card_vb, card_svg=svg,
+                                   deck_pitch=pitch)
+            for f, svg in svgs.items()}
+
+
+def _card_answer(cfg, layouts):
+    """One front's layouts as the bench draws them: per slot the printed line
+    texts, size, block centre and lead (all card units), and the share of the
+    size a Latin run sets at (``latin_scale``, as ``_words_overlay`` applies it)."""
+    alt = config.word_alt_scale(cfg, R._WORD_ALT_SCALE)
+    return [None if l is None else {
+        "lines": list(l.lines), "size": round(l.size, 4),
+        "center": round(l.center, 4) if l.center is not None else None,
+        "lead": round(l.lead, 4),
+        "latin": round(R.latin_scale(cfg, l.size, alt), 4),
+    } for l in layouts]
 
 
 def typefit(theme, words, overrides=None, title_lines=None):
@@ -82,9 +98,14 @@ def typefit(theme, words, overrides=None, title_lines=None):
     if not slots:
         return {"error": "this template has no calibrated word slots"}
 
+    cards = None
     if config.enforce_word_box(cfg) and config.is_single_card(cfg):
-        layouts = _real_card(theme, words, overrides,
-                             list(title_lines) if title_lines else ["MAYA"])
+        per_front = _real_cards(theme, words, overrides,
+                                list(title_lines) if title_lines else ["MAYA"])
+        layouts = next(iter(per_front.values()))
+        real_cfg = config.theme(theme)
+        cards = {str(f): _card_answer(real_cfg, lays)
+                 for f, lays in per_front.items()}
     else:
         face = config.resolve_word_font(theme)
         font = ImageFont.truetype(face, 200)
@@ -101,6 +122,8 @@ def typefit(theme, words, overrides=None, title_lines=None):
         "lines": [None if l is None else len(l.lines) for l in layouts],
         "word_box": round(slots[0]["y1"] - slots[0]["y0"], 4) if slots else None,
     }
+    if cards is not None:
+        out["cards"] = cards
 
     lines = title_lines or config.title_lines(cfg, "MAYA") if hasattr(config, "title_lines") \
         else (title_lines or ["MAYA"])

@@ -3107,7 +3107,9 @@
       lines.forEach((ln, j) => {
         // A free-pitch card (the box's rhythm gave way) steps every line by one
         // pitch, as the press grid does; otherwise the band's rhythm stands.
-        if (n || j) y += fit.free ? fit.freePitch : fit.step * (j ? tight : 1);
+        const at = fit.press && fit.press[x.i];
+        if (at) y = at.center + (j - (lines.length - 1) / 2) * at.pitch;
+        else if (n || j) y += fit.free ? fit.freePitch : fit.step * (j ? tight : 1);
         const base = y + fit.he * CENTER_DROP;
         if (j === 0) {
           const d = el('text', {
@@ -3966,7 +3968,7 @@
   // WHAT IS HOLDING THE SIZE, in the owner's words. The fit already knows — it
   // returns the edge it stopped at — and the only thing missing was saying so
   // anywhere she looks.
-  const HOLD = { width: 'הרוחב', height: 'הגובה', ceiling: 'התקרה' };
+  const HOLD = { width: 'הרוחב', height: 'הגובה', ceiling: 'התקרה', press: 'הדפוס' };
 
   /* HOW MANY MORE LINES THIS BOX CAN ABSORB, which is the difference between "a
      long word breaks" and "a long word shrinks the whole card".
@@ -4006,7 +4008,6 @@
       $('titleText').value = titleLines().lines.join('\n');
       $('titleTop').value = $('titleText').value;
     }
-    if (typeof askThePress === 'function') askThePress();
     const words = [0, 1, 2, 3].map((i) => $('w' + i).value.trim());
     let fit = wordFit(words, SEL);
     // The bounds are read BEFORE any ceiling is applied, so clamping the sliders
@@ -4077,6 +4078,7 @@
     const wall = $('wall');
     wall.textContent = '';
 
+    const pressKey = stateKey();
     FRONTS.forEach((k) => {
       const slot = document.createElement('div');
       slot.className = 'slot' + (k === SEL ? ' sel' : '');
@@ -4093,10 +4095,15 @@
         `<span class="sz">${r2(tf.size)}</span></div>`;
       const svg = cardSVG(k);
       const g = el('g', {});
-      const cfit = wordFit(words, k);
+      // WITH THE BOX ENFORCED THE WALL IS THE PRESS'S. Its own fit stays as the
+      // instant answer while she drags; once /typefit has answered for exactly
+      // these words and knobs, each card is drawn as that front prints.
+      const pc = pressCard(k, pressKey);
+      const cfit = pc ? pressFit(wordFit(words, k), pc) : wordFit(words, k);
       drawBox(g, S.band, 'band', cfit.bind);
       drawRows(g);
-      drawWords(g, words, cfit);
+      drawWords(g, pc ? pc.map((sl) => (sl ? sl.lines.join(' ') : '')) : words, cfit);
+      if (k === SEL) WALL_SEL_SIZE = cfit.he;
       drawBox(g, S.titles[k], 'title', tf.bind);
       if (k === SEL) {
         drawClear(g, clearRun(k, S.titles[k].y0, S.titles[k].y1), S.titles[k]);
@@ -4208,6 +4215,8 @@
     reMirror();
     readouts(fit);
     writeJSON();
+    // Asked LAST, with the knobs this paint just wrote (LAST_OUT).
+    if (typeof askThePress === 'function') askThePress();
   }
 
   function readouts(fit) {
@@ -4777,11 +4786,66 @@
 
   /* Debounced: a drag fires this on every frame otherwise, and the answer costs a
    python start. The last ask wins — an older reply that lands late is dropped. */
+  /* THE PRESS'S CARDS, kept under the exact request that produced them. The
+   wall uses them only while that request is still the current one, so a drag
+   falls back to the local fit at once and never shows a stale answer. */
+  let PRESS = null;
+  let WALL_SEL_SIZE = null;
+  function pressSig() {
+    return JSON.stringify({ words: pressWords(), overrides: LAST_OUT });
+  }
+  /* What she has SET — every control, the dragged geometry, the words. Unlike
+     the request body (whose row slots follow the last-fitted size) it cannot
+     change inside one paint, so the wall and the ask always mean one state. */
+  function stateKey() {
+    return JSON.stringify({
+      w: pressWords(),
+      f: FIELDS().map((e) => (e.type === 'checkbox' ? e.checked : e.value)),
+      S,
+    });
+  }
+  function pressCard(k, key) {
+    if (!$('wBox').checked || !PRESS || !PRESS.d.cards) return null;
+    if (PRESS.key !== (key || stateKey())) return null;
+    return PRESS.d.cards[k] || null;
+  }
+  /** The local fit with the press's answer for one card laid over it. */
+  function pressFit(local, pc) {
+    const live = pc.filter(Boolean);
+    if (!live.length) return local;
+    const he = live[0].size;
+    const layout = {};
+    const press = {};
+    pc.forEach((sl, i) => {
+      if (!sl) return;
+      layout[i] = sl.lines;
+      press[i] = { center: sl.center, pitch: sl.lead * sl.size };
+    });
+    // No ceiling ghost: it marks the LOCAL fit's unclamped size, which says
+    // nothing about a card the press set.
+    return {
+      ...local,
+      heGhost: 0,
+      enGhost: 0,
+      he,
+      en: he * live[0].latin,
+      layout,
+      press,
+      bind: 'press',
+      capped: false,
+      free: false,
+    };
+  }
+
   function askThePress() {
     const mine = ++pressAsk;
     const el = $('pressSays');
     if (!el || !LAST_OUT) return;
     clearTimeout(askThePress._t);
+    // Already answered for exactly this state: the wall has it, nothing to ask.
+    if (PRESS && PRESS.sig === pressSig()) return;
+    const sig = pressSig();
+    const key = stateKey();
     askThePress._t = setTimeout(async () => {
       try {
         const r = await fetch(
@@ -4789,7 +4853,7 @@
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ words: pressWords(), overrides: LAST_OUT }),
+            body: sig,
           }
         );
         if (mine !== pressAsk) return;
@@ -4799,7 +4863,11 @@
           el.className = 'pressbad';
           return;
         }
-        const mineSize = BOUND.lastWordSize;
+        PRESS = { sig, key, d };
+        // The wall draws the press's cards: repaint once, if they are for now.
+        if (d.cards && $('wBox').checked && key === stateKey()) paint();
+        const mineSize =
+          $('wBox').checked && pressCard(SEL, key) ? WALL_SEL_SIZE : BOUND.lastWordSize;
         const off = mineSize != null ? Math.abs(d.word_size - mineSize) : 0;
         el.textContent =
           'הדפוס מגדיר ' +

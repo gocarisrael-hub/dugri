@@ -135,4 +135,30 @@ describe('enforce_word_box in the bench', () => {
     expect(html).toContain('y += fit.free ? fit.freePitch : fit.step * (j ? tight : 1);');
     expect(html).toContain('free: !!(solved && solved.free),');
   });
+
+  // #785 made /typefit the real press; with the switch on the WALL now draws
+  // that answer, and its own fit is only the instant feedback while dragging.
+  it('draws the wall from the press only when the switch is on and the answer is current', () => {
+    const fn = html.match(/function pressCard\(k, key\) \{([\s\S]*?)\n {2}\}/)[1];
+    expect(fn).toContain("if (!$('wBox').checked || !PRESS || !PRESS.d.cards) return null;");
+    expect(fn).toContain('if (PRESS.key !== (key || stateKey())) return null;');
+    expect(html).toContain(
+      'const cfit = pc ? pressFit(wordFit(words, k), pc) : wordFit(words, k);'
+    );
+  });
+
+  it('asks the press after the paint has written its knobs, and repaints once on a current answer', () => {
+    const paint = html.match(/function paint\(\) \{([\s\S]*?)\n {2}\}\n/)[1];
+    expect(paint.trim().endsWith("if (typeof askThePress === 'function') askThePress();")).toBe(
+      true
+    );
+    expect(html).toContain("if (d.cards && $('wBox').checked && key === stateKey()) paint();");
+    expect(html).toContain('if (PRESS && PRESS.sig === pressSig()) return;');
+  });
+
+  it('places each line where the press centred it, without a ceiling ghost', () => {
+    expect(html).toContain('if (at) y = at.center + (j - (lines.length - 1) / 2) * at.pitch;');
+    const pf = html.match(/function pressFit\(local, pc\) \{([\s\S]*?)\n {2}\}/)[1];
+    expect(pf).toContain('heGhost: 0,');
+  });
 });
