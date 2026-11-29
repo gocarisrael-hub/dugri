@@ -45,6 +45,31 @@ def _slots(cfg, cell):
     return out
 
 
+def _real_card(theme, words, overrides, title_lines):
+    """``card_word_layouts`` for the first front, as a deck of this one card
+    would print it: the same artwork room, icons, title keep-out, deck rhythm
+    (``build.deck_pitch_for``) and fit as ``card_overlay``. Used when the design
+    holds its words in the box (``enforce_word_box``), whose rules (the box as
+    the room, the rhythm capped to it, the free-pitch wrap) the slot-only fit
+    below does not model."""
+    import build
+    import card_assets
+    config.set_typefit_overrides(theme, overrides or {})
+    cfg = config.theme(theme)
+    recipe = config.recipe_or_empty(cfg)
+    front = config.fronts(cfg)[0]
+    svg = card_assets.read_svg(config.card_path(theme, front))
+    vb = cfg.get("card_viewbox") or {"w": 223.92, "h": 312}
+    card_vb = (0, 0, float(vb["w"]), float(vb["h"]))
+    words = list(words)[: config.CARD_WORD_SLOTS]
+    need = R.card_pitch_need(theme, recipe, words, front_index=front,
+                             card_vb=card_vb, card_svg=svg)
+    pitch = build.deck_pitch_for(cfg, [need] if need else [])
+    return R.card_word_layouts(theme, recipe, words, title_lines=title_lines,
+                               front_index=front, card_vb=card_vb,
+                               card_svg=svg, deck_pitch=pitch)
+
+
 def typefit(theme, words, overrides=None, title_lines=None):
     cfg = dict(config.theme(theme))
     # Unsaved knobs answer for themselves — she is asking about numbers she has
@@ -57,14 +82,18 @@ def typefit(theme, words, overrides=None, title_lines=None):
     if not slots:
         return {"error": "this template has no calibrated word slots"}
 
-    face = config.resolve_word_font(theme)
-    font = ImageFont.truetype(face, 200)
-    layouts = R._word_layouts(
-        slots, list(words)[: len(slots)], font, 200, cell=cell,
-        word_size=cfg.get("word_size"),
-        max_size=config.type_ceiling(cfg, "word_max_he"),
-        enforce_box=config.enforce_word_box(cfg),
-    )
+    if config.enforce_word_box(cfg) and config.is_single_card(cfg):
+        layouts = _real_card(theme, words, overrides,
+                             list(title_lines) if title_lines else ["MAYA"])
+    else:
+        face = config.resolve_word_font(theme)
+        font = ImageFont.truetype(face, 200)
+        layouts = R._word_layouts(
+            slots, list(words)[: len(slots)], font, 200, cell=cell,
+            word_size=cfg.get("word_size"),
+            max_size=config.type_ceiling(cfg, "word_max_he"),
+            enforce_box=config.enforce_word_box(cfg),
+        )
     live = [l for l in layouts if l]
     out = {
         "theme": theme,
