@@ -70,6 +70,25 @@ so a relative reference resolves against the wrong directory and the background
 silently vanishes. `read_svg` absolutizes those references as it reads, and is a
 no-op on artwork that was never de-duplicated.
 
+## Words that wrap, and the word box
+
+One size per card, wrap first, shrink second (`_word_layouts` / `_fit_card` in
+`generator/render_page.py`). The first line is pinned to the first calibrated
+slot, every line steps by one pitch, and a card that wraps pays for the extra
+lines in paper: by default it may grow DOWN past the calibrated word box (the red
+box in `admin-bench.html`) to `room_bottom`, the printed frame's interior less
+clear air, stopping at any icon or a title below the words.
+
+A design can make the box a hard limit with `enforce_word_box: true` (the "לא
+לצאת מהקופסה" switch in the bench, saved through the template settings API).
+Then the envelope is the box itself, top of the first slot to the bottom of the
+last: an entry still wraps when every line fits inside it, otherwise the whole
+card's size shrinks. A pinned `word_size` becomes a ceiling the card may go
+under. A card holding a single entry is pinned to its first line and wraps down
+into the empty slots, instead of growing both ways out of the top of the box.
+Absent or `false` renders exactly as before. The bench's own fit honours the
+switch too, measured against the lines as it draws them.
+
 ## The two output artifacts
 
 ```

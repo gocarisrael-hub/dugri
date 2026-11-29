@@ -1,0 +1,122 @@
+// @vitest-environment node
+//
+// enforce_word_box ON THE SETTINGS API: whether a design's calibrated word box
+// is a hard limit (generator/config.enforce_word_box). Off (absent) a wrapped
+// card may grow down past the box; on, the card shrinks to stay inside it.
+// It has to be a real boolean, and a save that does not mention it must leave
+// the entry byte-identical, because absent is every shipped design.
+import { describe, it, expect, beforeAll } from 'vitest';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import os from 'node:os';
+import fs from 'node:fs';
+
+const require = createRequire(import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const serverDir = path.join(__dirname, '..', '..', 'server');
+
+function scaffold(entry) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dugri-enforcebox-'));
+  fs.mkdirSync(path.join(root, 'generator'), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, 'generator', 'themes.json'),
+    JSON.stringify(
+      {
+        seed: {
+          slug: 'seed',
+          calibrated: true,
+          title_style: {
+            fill: '#000000',
+            outline: '#000000',
+            outline_w: 0,
+            arch: 0,
+            shadow: false,
+          },
+          ...entry,
+        },
+      },
+      null,
+      1
+    ) + '\n',
+    'utf8'
+  );
+  return root;
+}
+
+describe('enforce_word_box on the settings API', () => {
+  let templates;
+  beforeAll(() => {
+    delete process.env.DATA_DIR;
+    delete require.cache[require.resolve(path.join(serverDir, 'templates.js'))];
+    templates = require(path.join(serverDir, 'templates.js'));
+  });
+
+  const save = (root, patch) => templates.updateTemplateSettings({ root, key: 'seed', patch });
+  const read = (root) =>
+    JSON.parse(fs.readFileSync(path.join(root, 'generator', 'themes.json'), 'utf8')).seed;
+
+  it('stores the switch the owner turned on', () => {
+    const root = scaffold({});
+    expect(save(root, { enforce_word_box: true }).error).toBeUndefined();
+    expect(read(root).enforce_word_box).toBe(true);
+  });
+
+  it('turns it back off: false is stored as false', () => {
+    const root = scaffold({ enforce_word_box: true });
+    expect(save(root, { enforce_word_box: false }).error).toBeUndefined();
+    expect(read(root).enforce_word_box).toBe(false);
+  });
+
+  it('leaves a template that never mentions it exactly as it was', () => {
+    const root = scaffold({ word_pitch: 27.58 });
+    const before = JSON.stringify(read(root));
+    expect(save(root, { word_pitch: 27.58 }).error).toBeUndefined();
+    expect(JSON.stringify(read(root))).toBe(before);
+  });
+
+  it('refuses anything that is not a boolean, and writes nothing', () => {
+    for (const bad of ['true', 1, 0, null, {}, []]) {
+      const root = scaffold({});
+      const res = save(root, { enforce_word_box: bad });
+      expect(res.error, JSON.stringify(bad)).toMatch(/enforce_word_box/);
+      expect('enforce_word_box' in read(root)).toBe(false);
+    }
+  });
+
+  it('keeps the other word knobs in the same save', () => {
+    const root = scaffold({ word_bold: true, word_pitch: 27.58 });
+    expect(save(root, { enforce_word_box: true, word_size: 20.44 }).error).toBeUndefined();
+    const after = read(root);
+    expect(after.enforce_word_box).toBe(true);
+    expect(after.word_size).toBe(20.44);
+    expect(after.word_bold).toBe(true);
+    expect(after.word_pitch).toBe(27.58);
+  });
+});
+
+// The bench draws its own fit, so the switch has to reach three places there:
+// the save (payload + SAVEABLE), the load (LIVE pre-fills it), and the room the
+// wall's fit uses. A switch that only saves is the word_bold bug the other way.
+describe('enforce_word_box in the bench', () => {
+  const html = fs.readFileSync(
+    path.join(__dirname, '..', '..', 'site', 'admin-bench.html'),
+    'utf8'
+  );
+
+  it('has the switch, pre-filled from the live entry', () => {
+    expect(html).toContain('id="wBox"');
+    expect(html).toContain("$('wBox').checked = LIVE.enforce_word_box === true;");
+  });
+
+  it('sends it and lets the save carry it', () => {
+    expect(html).toContain("enforce_word_box: $('wBox').checked,");
+    const saveable = html.match(/const SAVEABLE = \[([\s\S]*?)\];/)[1];
+    expect(saveable).toContain("'enforce_word_box'");
+  });
+
+  it('takes the room from the box when it is on', () => {
+    const fn = html.match(/function cardRoom\(key\) \{([\s\S]*?)\n {2}\}/)[1];
+    expect(fn).toMatch(/\$\('wBox'\)\.checked\) return \[band\.y0 \* CH, band\.y1 \* CH\]/);
+  });
+});
