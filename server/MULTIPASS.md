@@ -234,6 +234,74 @@ the order encrypted at rest (AES-GCM, a key in a new `MULTIPASS_CODE_KEY`) so
 credits are one click. It trades the "drop the code after redemption" rule, and
 the code would then sit in the volume backups for the life of the order.
 
+## Tax documents for the voucher part (research, nothing sent)
+
+Multipass require a tax invoice after a voucher payment: ONE document over the
+whole amount with a payment line per method (voucher and card), or, when the card
+page already issues one for the card part, a second document for the voucher part.
+Today Tranzila issues a document for every card charge, so a voucher order gets
+one for the card part only, and a voucher-only order gets none. Until the below is
+switched on, every voucher order alerts the owner with the figures to issue it by
+hand.
+
+What Tranzila's documents API offers (read 2026-11-30, docs only;
+[create-document](https://docs.tranzila.com/docs/invoices/invoices-api/create-document),
+[invoices-api](https://docs.tranzila.com/docs/invoices/invoices-api)):
+
+- `POST https://billing5.tranzila.com/api/documents_db/create_document`, with the
+  same four `X-tranzila-api-*` headers as the rest of the API (`server/tranzila.js`
+  `authHeaders`). Every answer is HTTP 200; `status_code` 0 is success.
+- `document_type`: `IR` חשבונית מס/קבלה (the default), `IN` חשבונית מס, `RE`
+  קבלה, `DI` חשבונית עסקה. `action`: 1 debit, 3 credit (with
+  `related_document_number` + `relation_type` to point at the original).
+- `payments` is a LIST: one document can carry several lines. Per line:
+  `payment_method` and `amount` (required), `other_description`, and card fields
+  (`cc_last_4_digits`, `cc_brand`, …). Codes: 1 credit card, 3 cheque, 4 bank
+  transfer, 5 cash, 6 PayPal, **10 other**. There is **no voucher / gift-card
+  code**: the voucher line is `10` with `other_description` (e.g. "שובר BUYME
+  ****4667, מולטיפאס 3639770").
+- `items` (name, `unit_price`) must total the `payments`, or it is refused (10008).
+- `txnindex` ties a document to a card transaction (the Reports API index).
+- **No test mode and no draft are documented.** A create call has to be assumed to
+  issue a real, numbered tax document, which cannot be deleted (only cancelled by a
+  credit document). Error 10007 ("document base number … not found in terminal
+  settings") suggests the documents module must be set up per terminal first.
+
+**Not documented, needs Tranzila (owner, by phone):** whether a document can be
+issued for an amount the terminal never charged (the voucher part); whether code
+10 with a description is what their accountant-facing reports expect for a
+voucher; the `relation_type` values; and a sandbox to try it.
+
+**The request, prepared, NOT sent.** A mixed order (79 ₪: 30 voucher, 49 card),
+one חשבונית מס/קבלה over the whole amount, if Tranzila confirm the card part's
+automatic document can be switched off for such orders:
+
+```json
+{
+  "terminal_name": "<terminal>",
+  "document_type": "IR",
+  "document_date": "2026-12-01",
+  "document_language": "heb",
+  "document_currency_code": "ILS",
+  "client_name": "<buyer>",
+  "client_email": "<buyer email>",
+  "txnindex": 123456,
+  "items": [{ "name": "משחק דוגרי — DG-1028", "unit_price": 79, "units_number": 1 }],
+  "payments": [
+    { "payment_method": 1, "amount": 49, "cc_last_4_digits": "1234" },
+    {
+      "payment_method": 10,
+      "amount": 30,
+      "other_description": "שובר BUYME ****4667 (מולטיפאס 3639770)"
+    }
+  ]
+}
+```
+
+Or, keeping Tranzila's automatic document for the card part, a second `IR` for the
+voucher part alone (one line, `payment_method` 10). Which of the two the owner
+wants, and the first real document, are hers to approve: nothing here is wired in.
+
 ## Open items
 
 Checks against the test service (spec 3.5). All **PENDING**: on 2026-11-30 the
