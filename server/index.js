@@ -2780,6 +2780,7 @@ const giftVouchers = giftVoucherRoutes.registerGiftVouchers(app, {
   makeRateLimiter,
   positiveNumber,
 });
+giftVoucherRoutes.registerGiftResolve(app, { requireAdmin, db });
 
 // Agent A: partner voucher pools (a reseller's single-use codes), in
 // server/routes/vouchers.js.
@@ -4251,6 +4252,17 @@ async function prepareGift(c, order, charged) {
   if (gs && gs.state === 'redeeming') {
     return { status: 409, refusal: { error: 'gift_in_progress' } };
   }
+  // A run a restart cut off: one of its lines may have been redeemed with no
+  // answer recorded. Nothing more is taken until the owner has checked it.
+  if (gs && gs.state === 'interrupted') {
+    return {
+      status: 409,
+      refusal: {
+        error: 'gift_interrupted',
+        message: settings.get('gift_voucher', 'error_unavailable'),
+      },
+    };
+  }
   const credit = giftCredit(order);
   const due = Math.max(0, round2(charged - credit));
   const holds = giftVouchers.enabled() ? db.giftHoldsForRedeem(c.id) : [];
@@ -4308,14 +4320,18 @@ async function redeemGiftLines(c, lines, run, total) {
     orderRef: db.orderRef(c) + '-' + run,
     persist: (i, state) =>
       db.setGiftSettle(c.id, { inflight: { line: i + 1, last4: lines[i].last4, ...state } }),
+    // Each line's outcome is written the moment it is known, and its hold (the
+    // full code) dropped with it: a restart after this line cannot redeem it
+    // again. A line not attempted (an earlier one came up short) keeps its hold.
+    onRecord: (i, rec) => {
+      db.recordGiftRedemptions(c.id, [rec]);
+      if (rec.status !== 'not_attempted') db.dropGiftHolds(c.id, [lines[i].id]);
+      db.setGiftSettle(c.id, { inflight: null });
+    },
+    ...(process.env.GIFT_VOUCHER_RECHECK_MS != null
+      ? { recheckMs: Number(process.env.GIFT_VOUCHER_RECHECK_MS) }
+      : {}),
   });
-  db.recordGiftRedemptions(c.id, out.records);
-  // A hold whose line was attempted is done with, either way: the code is not
-  // kept. One not attempted (an earlier voucher came up short) stays for the buyer.
-  db.dropGiftHolds(
-    c.id,
-    lines.filter((l, i) => out.records[i].status !== 'not_attempted').map((l) => l.id)
-  );
   db.setGiftSettle(c.id, {
     state: out.missing > 0 ? 'short' : 'done',
     inflight: null,
@@ -4429,6 +4445,10 @@ function reportGiftInterrupted(cid) {
   );
 }
 for (const id of db.interruptGiftSettles()) reportGiftInterrupted(id);
+// Abandoned holds (full codes) go after a day, whether or not anyone opens the
+// collection again: once at boot, then hourly.
+db.sweepGiftHolds();
+setInterval(() => db.sweepGiftHolds(), 60 * 60 * 1000).unref();
 
 // Redemptions running after a card settle, so a test (and nothing else) can wait
 // for them: app.giftIdle().
@@ -4446,6 +4466,28 @@ async function payWithGift(req, res, c, ctx) {
     const run = crypto.randomBytes(3).toString('hex');
     if (!db.beginGiftSettle(c.id, { run }))
       return res.status(409).json({ error: 'gift_in_progress' });
+    // RE-READ under the run. prepareGift awaited Multipass, and another request
+    // may have finished in between: paid the order, redeemed these holds, or
+    // added to what is already paid. From beginGiftSettle on no other run can
+    // start, so what is read here is what this run acts on.
+    const now = db.getCollection(c.id);
+    const stillHeld = new Set(db.giftHoldsForRedeem(c.id).map((h) => h.id));
+    if (
+      now.order.paid ||
+      giftCredit(now.order) !== gift.credit ||
+      !gift.lines.every((l) => stillHeld.has(l.id))
+    ) {
+      db.setGiftSettle(c.id, { state: 'idle', inflight: null });
+      return res.status(409).json(
+        now.order.paid
+          ? { error: 'already paid' }
+          : {
+              error: 'gift_changed',
+              message: settings.get('gift_voucher', 'balance_changed'),
+              gift: db.giftHolds(c.id),
+            }
+      );
+    }
     const out = await redeemGiftLines(c, gift.lines, run, round2(charged - gift.credit));
     if (out.missing > 0) {
       reportGiftShort(c, out.missing, out.records);
@@ -4509,6 +4551,9 @@ async function finishGiftAfterCard(token, run) {
   const missing = round2(out.missing + lost);
   if (missing > 0) {
     db.setGiftSettle(c.id, { state: 'short', missing });
+    // This window's charge is done with: the buyer may now pay the rest or add a
+    // voucher without "a payment is open" standing in her way.
+    db.resolvePaySession(c.id, token);
     return reportGiftShort(c, missing, out.records);
   }
   const again = db.findPaySession(token);
@@ -5178,6 +5223,21 @@ function settleVerifiedPayment(match, { method, transactionId, approvalNo, vouch
   // so the vouchers are redeemed NOW, and the order is paid only once they have
   // come through (finishGiftAfterCard calls back in with giftDone). The card
   // transaction counts as spent from this write on (db.isTransactionUsed).
+  // ONE CHARGE PAYS ONCE. A card part already recorded beside this order's gift
+  // vouchers is spent: a replayed PeleCard callback or a second sweep for it
+  // settles nothing, and is never counted again (giftDone is the run's own call
+  // back in, with that same card). Scoped to this order's recorded card parts on
+  // purpose: nothing else about how PeleCard settles changes here.
+  const recordedCards = (c.order.gift_settle && c.order.gift_settle.cards) || [];
+  if (
+    !giftDone &&
+    transactionId != null &&
+    recordedCards.some(
+      (k) => k.method === method && String(k.transaction_id) === String(transactionId)
+    )
+  ) {
+    return false;
+  }
   if (!giftDone && Array.isArray(session.gift) && session.gift.length) {
     const run = crypto.randomBytes(3).toString('hex');
     const card = {
@@ -5189,6 +5249,13 @@ function settleVerifiedPayment(match, { method, transactionId, approvalNo, vouch
       charged: Number(session.charged_total),
       at: new Date().toISOString(),
     };
+    const gsNow = c.order.gift_settle;
+    if (gsNow && gsNow.state === 'interrupted') {
+      // The money is in: keep the card part (once) and tell the owner, but redeem
+      // nothing until she has checked the cut-off run.
+      if (db.recordGiftCard(c.id, card)) reportGiftInterrupted(c.id);
+      return true;
+    }
     if (!db.beginGiftSettle(c.id, { run, card })) return false;
     trackGiftJob(
       finishGiftAfterCard(session.token, run).catch((e) =>
@@ -5201,12 +5268,16 @@ function settleVerifiedPayment(match, { method, transactionId, approvalNo, vouch
   // beside gift vouchers (a short redemption, then the buyer paid the rest).
   const giftCards = (c.order.gift_settle && c.order.gift_settle.cards) || [];
   const earlierCards = giftCards.filter((k) => String(k.transaction_id) !== String(transactionId));
+  // Undefined stays undefined: a legacy session with no charged_total must not
+  // become NaN on the order.
   const cardTotal =
-    Math.round(
-      (Number(session.charged_total) +
-        earlierCards.reduce((s, k) => s + (Number(k.charged) || 0), 0)) *
-        100
-    ) / 100;
+    session.charged_total == null && !earlierCards.length
+      ? session.charged_total
+      : Math.round(
+          (Number(session.charged_total || 0) +
+            earlierCards.reduce((s, k) => s + (Number(k.charged) || 0), 0)) *
+            100
+        ) / 100;
   const hasGift = !!(c.order.gift_vouchers && c.order.gift_vouchers.length);
   // metaClaim: the Meta report is claimed inside THIS write. The alternative
   // was a second synchronous whole-store write on the hot path of a charge
@@ -6914,6 +6985,7 @@ module.exports = app;
 // timers (which tests never start).
 module.exports.tranzilaSweeper = tranzilaSweeper;
 module.exports.giftIdle = () => Promise.all([...giftJobs]);
+module.exports.settleVerifiedPayment = settleVerifiedPayment;
 Object.defineProperty(module.exports, 'tranzilaAlertSends', {
   get: tranzilaAlertSends,
   enumerable: true,

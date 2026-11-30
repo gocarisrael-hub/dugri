@@ -26,7 +26,13 @@
 const HOLD_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_HOLDS = 20;
 
-function giftVouchersBlock({ _db, saveDb, uid, nowIso, now = Date.now }) {
+const hasCard = (gs, card) =>
+  !!(gs && Array.isArray(gs.cards)) &&
+  gs.cards.some(
+    (k) => k.method === card.method && String(k.transaction_id) === String(card.transaction_id)
+  );
+
+function giftVouchersBlock({ _db, saveDb, uid, nowIso, now = () => Date.now() }) {
   function holdsMap() {
     if (!_db.gift_holds || typeof _db.gift_holds !== 'object') _db.gift_holds = {};
     return _db.gift_holds;
@@ -129,7 +135,12 @@ function giftVouchersBlock({ _db, saveDb, uid, nowIso, now = Date.now }) {
       const c = _db.collections.find((x) => x.id === cid);
       if (!c || !c.order) return false;
       const gs = c.order.gift_settle;
-      if (gs && gs.state === 'redeeming') return false;
+      // Another run is going, or one was cut off and waits for the owner: a new
+      // run could redeem a line the cut-off one already took.
+      if (gs && (gs.state === 'redeeming' || gs.state === 'interrupted')) return false;
+      // The same card charge twice (a replayed callback, a second sweep) is one
+      // card part, never two.
+      if (card && hasCard(gs, card)) return false;
       // Card parts accumulate: a short run leaves its card charge here, and the
       // buyer's next payment for the difference may bring a card part of its own.
       const cards = gs && Array.isArray(gs.cards) ? gs.cards : [];
@@ -150,6 +161,60 @@ function giftVouchersBlock({ _db, saveDb, uid, nowIso, now = Date.now }) {
       Object.assign(c.order.gift_settle, patch);
       saveDb();
       return true;
+    },
+
+    // A card charge that settled while the order's vouchers wait for the owner
+    // (an interrupted run): kept, once, so it counts as spent and is in her alert.
+    recordGiftCard(cid, card) {
+      const c = _db.collections.find((x) => x.id === cid);
+      if (!c || !c.order || !c.order.gift_settle) return false;
+      const gs = c.order.gift_settle;
+      if (hasCard(gs, card)) return false;
+      gs.cards = [...(gs.cards || []), card];
+      saveDb();
+      return true;
+    },
+
+    // The owner has checked an interrupted run in Multipass and recorded what it
+    // did: the order can take payments again.
+    resolveGiftInterruption(cid) {
+      const c = _db.collections.find((x) => x.id === cid);
+      const gs = c && c.order && c.order.gift_settle;
+      if (!gs || gs.state !== 'interrupted') return false;
+      gs.state = 'resolved';
+      gs.resolved_at = nowIso();
+      gs.inflight = null;
+      saveDb();
+      return true;
+    },
+
+    // A card window whose purchase came up short: no longer "in flight", so the
+    // buyer can add another voucher or pay the rest without waiting out its TTL.
+    resolvePaySession(cid, token) {
+      const c = _db.collections.find((x) => x.id === cid);
+      const ss = c && c.order && c.order.pelecard && c.order.pelecard.sessions;
+      const sess = Array.isArray(ss) ? ss.find((x) => x.token === token) : null;
+      if (!sess || sess.resolved) return false;
+      sess.resolved = true;
+      saveDb();
+      return true;
+    },
+
+    // Drop every hold past its day, across the store. Run at boot and hourly, so
+    // an abandoned checkout's full codes do not sit in the data file (and its
+    // backups) until somebody happens to open that collection again.
+    sweepGiftHolds() {
+      const map = holdsMap();
+      let dropped = 0;
+      for (const cid of Object.keys(map)) {
+        const list = Array.isArray(map[cid]) ? map[cid] : [];
+        const fresh = list.filter((h) => now() - Date.parse(h.added_at) < HOLD_TTL_MS);
+        dropped += list.length - fresh.length;
+        if (fresh.length) map[cid] = fresh;
+        else delete map[cid];
+      }
+      if (dropped) saveDb();
+      return dropped;
     },
 
     // Runs a restart cut off in the middle. They are NOT resumed: an attempt may

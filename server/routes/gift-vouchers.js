@@ -81,10 +81,18 @@ function registerGiftVouchers(
   // Ask Multipass for the balance. Answers the refusal itself and returns null,
   // or returns the budget reply.
   async function budget(res, code, keys) {
+    // The attempt is RESERVED before the await: checked-then-counted would let a
+    // burst of parallel guesses all pass the check before any of them failed.
+    if (!block.begin(keys)) {
+      res.status(429).json({ error: 'blocked', message: settings.get('gift_voucher', 'blocked') });
+      return null;
+    }
     let r;
+    let failed = false;
     try {
       r = await multipass.getBudget(code);
     } catch (e) {
+      block.end(keys, false);
       // Multipass did not answer: not the buyer's fault, so not counted.
       console.error('[gift-voucher] balance check failed: ' + ((e && e.message) || e));
       res
@@ -92,8 +100,9 @@ function registerGiftVouchers(
         .json({ error: 'unavailable', message: settings.get('gift_voucher', 'error_unavailable') });
       return null;
     }
+    failed = !r.ok || !(Number(r.balance) > 0);
+    block.end(keys, failed);
     if (!r.ok) {
-      block.fail(keys);
       // Multipass's own text goes to the log (never with the code); the buyer
       // sees a general message.
       console.warn('[gift-voucher] refused: ' + String(r.error || '').slice(0, 120));
@@ -103,7 +112,6 @@ function registerGiftVouchers(
       return null;
     }
     if (!(Number(r.balance) > 0)) {
-      block.fail(keys);
       res
         .status(400)
         .json({ error: 'empty', message: settings.get('gift_voucher', 'error_refused') });
@@ -184,4 +192,17 @@ function registerGiftVouchers(
   return { enabled };
 }
 
-module.exports = { registerGiftVouchers, COPY_KEYS };
+// The owner, after checking an interrupted run in Multipass: lets the order take
+// payments again. What the run did is already on the order line by line.
+//   POST /api/admin/collections/:id/gift/resolve
+function registerGiftResolve(app, { requireAdmin, db }) {
+  app.post('/api/admin/collections/:id/gift/resolve', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    if (!db.resolveGiftInterruption(req.params.id)) {
+      return res.status(409).json({ error: 'nothing interrupted' });
+    }
+    res.json({ ok: true, gift_settle: db.getCollection(req.params.id).order.gift_settle });
+  });
+}
+
+module.exports = { registerGiftVouchers, registerGiftResolve, COPY_KEYS };

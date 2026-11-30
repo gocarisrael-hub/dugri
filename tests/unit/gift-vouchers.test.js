@@ -46,6 +46,28 @@ describe('the guessing block', () => {
   });
 });
 
+// Review #788 (6): a burst of parallel guesses must not all pass blocked() before
+// the first of them has failed.
+describe('the guessing block, under parallel attempts', () => {
+  it('counts attempts in flight, so no more than the limit can be out at once', () => {
+    const b = gv.makeAttemptBlock({ now: () => 0 });
+    let admitted = 0;
+    for (let i = 0; i < 15; i++) if (b.begin('ip:1')) admitted++;
+    expect(admitted).toBe(10);
+    for (let i = 0; i < 10; i++) b.end('ip:1', true);
+    expect(b.blocked('ip:1')).toBe(true);
+  });
+
+  it('a success gives its slot back and counts nothing', () => {
+    const b = gv.makeAttemptBlock({ now: () => 0 });
+    for (let i = 0; i < 30; i++) {
+      expect(b.begin('ip:1')).toBe(true);
+      b.end('ip:1', false);
+    }
+    expect(b.blocked('ip:1')).toBe(false);
+  });
+});
+
 describe('pricing: vouchers come last, and never past what is due', () => {
   it('one voucher on part of the charge', () => {
     expect(gv.allocate(279, [{ id: 'a', amount: 100 }])).toEqual({
@@ -126,7 +148,14 @@ const ok = (approved, id = '900') => ({
 });
 
 describe('redeeming one voucher', () => {
-  const base = { code: '101614724667', amount: 100, total: 279, orderRef: 'DG-1028', line: 1 };
+  const base = {
+    code: '101614724667',
+    amount: 100,
+    total: 279,
+    orderRef: 'DG-1028',
+    line: 1,
+    wait: async () => {},
+  };
 
   it('a full approval', async () => {
     const client = fakeClient({ add: [ok(100)], last: [] });
@@ -173,7 +202,10 @@ describe('redeeming one voucher', () => {
   });
 
   it('a timeout that never arrived is tried once more under a NEW PosTranId', async () => {
-    const client = fakeClient({ add: [uncertain(), ok(100, '902')], last: [{ found: false }] });
+    const client = fakeClient({
+      add: [uncertain(), ok(100, '902')],
+      last: [{ found: false }, { found: false }],
+    });
     const r = await gv.redeemOne({ client, ...base });
     expect(r).toMatchObject({ status: 'redeemed', posTranId: 'DG-1028-1-2' });
     expect(client.sent.map((s) => s.posTranId)).toEqual(['DG-1028-1-1', 'DG-1028-1-2']);
@@ -201,6 +233,29 @@ describe('redeeming one voucher', () => {
     expect(client.addTransaction).toHaveBeenCalledTimes(1);
   });
 
+  // Review #788 (7): "nothing found" right after a timeout can mean "still on its
+  // way inside Multipass". Read it back once more after a pause, before any resend.
+  it('waits and looks again before resending, and finds the slow one', async () => {
+    const wait = vi.fn(async () => {});
+    const client = fakeClient({
+      add: [uncertain()],
+      last: [
+        { found: false },
+        {
+          found: true,
+          ok: true,
+          posTranId: 'DG-1028-1-1',
+          approved: 100,
+          mltpTransactionId: '903',
+        },
+      ],
+    });
+    const r = await gv.redeemOne({ client, ...base, wait, recheckMs: 2500 });
+    expect(r).toMatchObject({ status: 'redeemed', mltpTransactionId: '903' });
+    expect(client.addTransaction).toHaveBeenCalledTimes(1);
+    expect(wait).toHaveBeenCalledWith(2500);
+  });
+
   it('a recovery lookup that fails too leaves the outcome unknown, and nothing is retried', async () => {
     const client = fakeClient({ add: [uncertain()], last: [uncertain()] });
     expect((await gv.redeemOne({ client, ...base })).status).toBe('unknown');
@@ -210,7 +265,7 @@ describe('redeeming one voucher', () => {
   it('two timeouts that never arrived stop at two attempts', async () => {
     const client = fakeClient({
       add: [uncertain(), uncertain()],
-      last: [{ found: false }, { found: false }],
+      last: [{ found: false }, { found: false }, { found: false }, { found: false }],
     });
     expect((await gv.redeemOne({ client, ...base })).status).toBe('unknown');
     expect(client.addTransaction).toHaveBeenCalledTimes(2);
@@ -218,7 +273,10 @@ describe('redeeming one voucher', () => {
 
   it('records each attempt before it is sent', async () => {
     const persist = vi.fn();
-    const client = fakeClient({ add: [uncertain(), ok(100)], last: [{ found: false }] });
+    const client = fakeClient({
+      add: [uncertain(), ok(100)],
+      last: [{ found: false }, { found: false }],
+    });
     await gv.redeemOne({ client, ...base, persist });
     expect(persist.mock.calls.map(([s]) => s.pos_tran_id)).toEqual(['DG-1028-1-1', 'DG-1028-1-2']);
   });
@@ -255,6 +313,30 @@ describe('redeeming every voucher on an order', () => {
     expect(r.missing).toBe(119);
     expect(r.records.map((x) => x.status)).toEqual(['redeemed', 'not_attempted']);
     expect(client.addTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  // Review #788 (1): each line's record reaches the store BEFORE the next line is
+  // sent, so a restart between two lines can never forget one that went through.
+  it('hands each record over before the next line is sent', async () => {
+    const order = [];
+    const client = fakeClient({ add: [ok(100, '1'), ok(79, '2')], last: [] });
+    client.addTransaction.mockImplementation(async (args) => {
+      order.push('send ' + args.posTranId);
+      return args.posTranId.endsWith('-1-1') ? ok(100, '1') : ok(79, '2');
+    });
+    await gv.redeemAll({
+      client,
+      lines,
+      total: 279,
+      orderRef: 'DG-9',
+      onRecord: (i, rec) => order.push('record ' + i + ' ' + rec.status),
+    });
+    expect(order).toEqual([
+      'send DG-9-1-1',
+      'record 0 redeemed',
+      'send DG-9-2-1',
+      'record 1 redeemed',
+    ]);
   });
 
   it('a refused voucher counts as missing in full', async () => {

@@ -30,6 +30,8 @@ const ENV = {
   MULTIPASS_PASSWORD: 'pw-secret',
   MULTIPASS_POS_ID: '11281',
   MULTIPASS_TIMEOUT_MS: '200',
+  GIFT_VOUCHER_RECHECK_MS: '0',
+  ADMIN_KEY: 'owner-key',
 };
 const PDF = 79;
 
@@ -42,13 +44,22 @@ let base;
 let mpLib;
 
 // --- a fake Multipass: balances in agorot, every AddTransaction recorded -------
-const mp = { cards: {}, sent: [], tx: 1000, last: {}, hangNext: false, dropNext: false };
+const mp = {
+  cards: {},
+  sent: [],
+  budgets: 0,
+  tx: 1000,
+  last: {},
+  hangNext: false,
+  budgetDelays: [],
+};
 function mpReset() {
   mp.cards = {};
   mp.sent = [];
   mp.last = {};
   mp.hangNext = false;
-  mp.dropNext = false;
+  mp.budgets = 0;
+  mp.budgetDelays = [];
 }
 const field = (xml, n) => mpLib.readTag(xml, n);
 function soap(method, inner) {
@@ -165,6 +176,11 @@ beforeAll(async () => {
             )
           );
         }
+        if (body.includes('<GetBudget')) {
+          mp.budgets++;
+          const ms = mp.budgetDelays.shift();
+          if (ms) await new Promise((r) => setTimeout(r, ms));
+        }
         return { ok: true, status: 200, text: async () => mpAnswer(body, opts.headers.SOAPAction) };
       }
       throw new Error('unexpected fetch ' + url);
@@ -191,16 +207,16 @@ beforeEach(async () => {
   mpReset();
 });
 
-async function post(urlPath, body) {
+async function post(urlPath, body, headers = {}) {
   const res = await realFetch(base + urlPath, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(body),
   });
   return { status: res.status, body: await res.json().catch(() => ({})) };
 }
-const gift = (c, op, body = {}) =>
-  post(`/api/collections/${c.id}/gift/${op}`, { owner_token: c.owner_token, ...body });
+const gift = (c, op, body = {}, headers) =>
+  post(`/api/collections/${c.id}/gift/${op}`, { owner_token: c.owner_token, ...body }, headers);
 const payInit = (c, body = {}) =>
   post(`/api/collections/${c.id}/pay/init`, {
     owner_token: c.owner_token,
@@ -486,9 +502,188 @@ describe('a restart in the middle of a redemption', () => {
   });
 });
 
+// --- review #788 ------------------------------------------------------------
+
+describe('review #788: a run a restart cut off', () => {
+  // (1) The cut-off run may have redeemed a line with no answer recorded. A new
+  // pay/init must not redeem the same holds again under a fresh run id.
+  it('blocks pay/init until the owner resolves it, and redeems nothing', async () => {
+    const c = db.createCollection('נקטע ושילמו שוב');
+    const code = card(500);
+    await gift(c, 'add', { code, amount: 500 });
+    db.setOrder(c.id, c.owner_token, { version: 'pdf' });
+    db.beginGiftSettle(c.id, { run: 'aaa111' });
+    db.interruptGiftSettles();
+    const r = await payInit(c);
+    expect(r.status).toBe(409);
+    expect(r.body.error).toBe('gift_interrupted');
+    expect(mp.sent).toHaveLength(0);
+    expect(db.getCollection(c.id).order.paid).toBe(false);
+
+    // The owner checks Multipass and resolves it; the order can be paid again.
+    const res = await realFetch(
+      base + `/api/admin/collections/${c.id}/gift/resolve?key=${process.env.ADMIN_KEY}`,
+      {
+        method: 'POST',
+      }
+    );
+    expect(res.status).toBe(200);
+    expect((await payInit(c)).body).toMatchObject({ paid: true });
+  });
+
+  it('a card charge that lands meanwhile is kept once and redeems nothing', async () => {
+    const c = db.createCollection('אשראי בזמן נקטע');
+    const code = card(30);
+    await gift(c, 'add', { code, amount: 30 });
+    await payInit(c);
+    const session = db.getCollection(c.id).order.pelecard.sessions.slice(-1)[0];
+    db.beginGiftSettle(c.id, { run: 'bbb222' });
+    db.interruptGiftSettles();
+    charge(session.token, PDF - 30);
+    await sweep();
+    await sweep();
+    const order = db.getCollection(c.id).order;
+    expect(order.paid).toBe(false);
+    expect(order.gift_settle.cards).toHaveLength(1);
+    expect(mp.sent).toHaveLength(0);
+  });
+});
+
+describe('review #788: one card charge pays once', () => {
+  // (2) A replayed callback for a card part already recorded beside vouchers must
+  // not add it again: each copy raised giftCredit until an underpaid order looked
+  // covered.
+  it('a replay of a recorded card part settles nothing and is not counted twice', async () => {
+    const c = db.createCollection('שידור חוזר');
+    const code = card(50);
+    await gift(c, 'add', { code, amount: 50 });
+    await payInit(c);
+    const session = db.getCollection(c.id).order.pelecard.sessions.slice(-1)[0];
+    mp.cards[code].balance = 0;
+    const index = charge(session.token, PDF - 50);
+    await sweep();
+    expect(db.getCollection(c.id).order.gift_settle.state).toBe('short');
+    for (let i = 0; i < 3; i++) {
+      const out = app.settleVerifiedPayment(db.findPaySession(session.token), {
+        method: 'tranzila',
+        transactionId: String(index),
+      });
+      expect(out).toBe(false);
+    }
+    await app.giftIdle();
+    const order = db.getCollection(c.id).order;
+    expect(order.gift_settle.cards).toHaveLength(1);
+    expect(order.paid).toBe(false);
+  });
+
+  it('the store refuses the same card twice', () => {
+    const c = db.createCollection('אותו כרטיס');
+    db.setOrder(c.id, c.owner_token, { version: 'pdf' });
+    const card1 = { method: 'pelecard', transaction_id: '77', charged: 10 };
+    expect(db.beginGiftSettle(c.id, { run: 'r1', card: card1 })).toBe(true);
+    db.setGiftSettle(c.id, { state: 'short' });
+    expect(db.beginGiftSettle(c.id, { run: 'r2', card: { ...card1 } })).toBe(false);
+    expect(db.getCollection(c.id).order.gift_settle.cards).toHaveLength(1);
+  });
+});
+
+describe('review #788: two pay/init at once', () => {
+  // (3) B read the holds and balances before A finished; acting on them after A
+  // paid the order would redeem the same voucher twice.
+  it('the later one re-reads and redeems nothing', async () => {
+    const c = db.createCollection('במקביל');
+    // Enough left after one redemption that B's own balance check still passes.
+    const code = card(1000);
+    await gift(c, 'add', { code, amount: 500 });
+    // A's re-check takes a moment, so B arrives and passes the paid check while A
+    // is out; B's re-check comes back only after A has redeemed and paid.
+    mp.budgetDelays = [50, 300];
+    const [a, b] = await Promise.all([payInit(c), payInit(c)]);
+    expect([a.body.paid, b.body.paid].filter(Boolean)).toHaveLength(1);
+    expect(mp.sent).toHaveLength(1);
+    expect(mp.cards[code].balance).toBe((1000 - PDF) * 100);
+  });
+});
+
+describe('review #788: after a short card order', () => {
+  // (4) The window's session stayed "in flight", so adding a voucher for the rest
+  // was refused with "a payment is open" for the session's whole TTL.
+  it('the window is released, and another voucher can pay the rest at once', async () => {
+    const c = db.createCollection('קצר ושובר נוסף');
+    const code = card(50);
+    await gift(c, 'add', { code, amount: 50 });
+    await payInit(c);
+    const session = db.getCollection(c.id).order.pelecard.sessions.slice(-1)[0];
+    mp.cards[code].balance = 0;
+    charge(session.token, PDF - 50);
+    await sweep();
+    expect(db.findPaySession(session.token).session.resolved).toBe(true);
+    await gift(c, 'add', { code: card(50), amount: 50 });
+    const r = await payInit(c);
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ paid: true });
+  });
+});
+
+describe('review #788: abandoned holds', () => {
+  // (5) A day-old hold was dropped only when its collection was read again.
+  it('are swept across the store, without the collection being opened', async () => {
+    const c = db.createCollection('ננטש');
+    const code = card(20);
+    await gift(c, 'add', { code, amount: 20 });
+    const store = JSON.parse(
+      fs.readFileSync(path.join(process.env.DATA_DIR, 'dugri-data.json'), 'utf8')
+    );
+    expect(JSON.stringify(store.gift_holds)).toContain(code);
+    const realNow = Date.now;
+    Date.now = () => realNow() + 25 * 60 * 60 * 1000;
+    try {
+      expect(db.sweepGiftHolds()).toBeGreaterThan(0);
+    } finally {
+      Date.now = realNow;
+    }
+    expect(
+      fs.readFileSync(path.join(process.env.DATA_DIR, 'dugri-data.json'), 'utf8')
+    ).not.toContain(code);
+  });
+});
+
+describe('review #788: a legacy session', () => {
+  it('with no charged_total leaves the order charged_total unset, never NaN', () => {
+    const c = db.createCollection('ישן');
+    db.setOrder(c.id, c.owner_token, { version: 'pdf' });
+    db.recordPaymentInit(c.id, {
+      paramToken: 'legacy-tok',
+      charged_total: 79,
+      provider: 'tranzila',
+    });
+    const match = db.findPaySession('legacy-tok');
+    delete match.session.charged_total;
+    app.settleVerifiedPayment(match, { method: 'tranzila', transactionId: 'L1' });
+    const order = db.getCollection(c.id).order;
+    expect(order.paid).toBe(true);
+    expect(Number.isNaN(order.charged_total)).toBe(false);
+  });
+});
+
 // Last on purpose: every test here comes from the same address, so once this one
 // blocks it, nothing after it could add a voucher.
 describe('the guessing block', () => {
+  // (6) Fifteen guesses fired at once: all used to pass blocked() before the first
+  // failed. At most ten may reach Multipass.
+  it('fifteen parallel guesses: no more than ten reach Multipass', async () => {
+    const c = db.createCollection('ניחושים במקביל');
+    mp.budgetDelays = Array(15).fill(50);
+    const all = await Promise.all(
+      // Its own client address, so the shared 127.0.0.1 bucket is left alone.
+      Array.from({ length: 15 }, (_, i) =>
+        gift(c, 'check', { code: '8888000' + i }, { 'X-Forwarded-For': '10.9.9.9' })
+      )
+    );
+    expect(mp.budgets).toBeLessThanOrEqual(10);
+    expect(all.filter((r) => r.status === 429).length).toBeGreaterThanOrEqual(5);
+  });
+
   it('ten failures in a minute block checking and adding, but not removing', async () => {
     const c = db.createCollection('ניחושים');
     for (let i = 0; i < 10; i++) {

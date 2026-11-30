@@ -29,6 +29,7 @@ function makeAttemptBlock({
 } = {}) {
   const fails = new Map();
   const blockedUntil = new Map();
+  const pending = new Map();
   const trim = (map) => {
     if (map.size > maxKeys) map.delete(map.keys().next().value);
   };
@@ -36,6 +37,29 @@ function makeAttemptBlock({
     blocked(keys) {
       const t = now();
       return [].concat(keys).some((k) => (blockedUntil.get(k) || 0) > t);
+    },
+    // RESERVE an attempt before the awaited Multipass call, so a burst of
+    // parallel requests cannot all pass blocked() before any of them has failed:
+    // a key whose failures plus attempts in flight reach the limit is refused.
+    // end(keys, failed) releases the slot and counts a failure when there was one.
+    begin(keys) {
+      const t = now();
+      const ks = [].concat(keys);
+      for (const k of ks) {
+        if ((blockedUntil.get(k) || 0) > t) return false;
+        const recent = (fails.get(k) || []).filter((x) => t - x < windowMs).length;
+        if (recent + (pending.get(k) || 0) >= limit) return false;
+      }
+      for (const k of ks) pending.set(k, (pending.get(k) || 0) + 1);
+      return true;
+    },
+    end(keys, failed) {
+      for (const k of [].concat(keys)) {
+        const n = (pending.get(k) || 0) - 1;
+        if (n > 0) pending.set(k, n);
+        else pending.delete(k);
+      }
+      if (failed) this.fail(keys);
     },
     fail(keys) {
       const t = now();
@@ -116,7 +140,21 @@ function posTranId(orderRef, line, attempt) {
 // means it never arrived, and one more attempt goes out under a NEW PosTranId.
 // `persist(state)` is called before each send so a crash leaves a trace of the
 // attempt in flight.
-async function redeemOne({ client, code, amount, total, orderRef, line, persist = () => {} }) {
+// A "nothing found" right after a timeout may only mean the transaction is still
+// on its way inside Multipass, so it is read back once more after `recheckMs`
+// before anything is sent again.
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function redeemOne({
+  client,
+  code,
+  amount,
+  total,
+  orderRef,
+  line,
+  persist = () => {},
+  recheckMs = 3000,
+  wait = sleep,
+}) {
   for (let attempt = 1; attempt <= 2; attempt++) {
     const id = posTranId(orderRef, line, attempt);
     persist({ pos_tran_id: id, attempt, state: 'sending' });
@@ -131,9 +169,17 @@ async function redeemOne({ client, code, amount, total, orderRef, line, persist 
       } catch {
         return { status: 'unknown', posTranId: id };
       }
+      if (!last.found) {
+        await wait(recheckMs);
+        try {
+          last = await client.getLastOperation(code);
+        } catch {
+          return { status: 'unknown', posTranId: id };
+        }
+      }
       if (last.found && last.posTranId === id) r = last;
       else if (last.found) return { status: 'unknown', posTranId: id };
-      else continue; // never arrived: try once more, under a new id
+      else continue; // never arrived, twice: try once more, under a new id
     }
     if (!r.ok) return { status: 'refused', error: r.error || '', posTranId: id };
     return {
@@ -157,7 +203,13 @@ async function redeemAll({
   total,
   orderRef,
   persist = () => {},
+  // Called with (i, record) the moment each line is decided, so the record is
+  // in the store before the next line is sent: a restart can never lose a
+  // redemption that went through and invite a second one.
+  onRecord = () => {},
   now = () => new Date(),
+  recheckMs,
+  wait,
 }) {
   const records = [];
   let missing = 0;
@@ -179,6 +231,7 @@ async function redeemAll({
       rec.status = 'not_attempted';
       missing += toAgorot(l.amount);
       records.push(rec);
+      onRecord(i, rec);
       continue;
     }
     const r = await redeemOne({
@@ -189,6 +242,8 @@ async function redeemAll({
       orderRef,
       line: i + 1,
       persist: (s) => persist(i, s),
+      ...(recheckMs != null ? { recheckMs } : {}),
+      ...(wait ? { wait } : {}),
     });
     rec.pos_tran_id = r.posTranId || null;
     if (r.status === 'redeemed' && r.approved > 0) {
@@ -203,6 +258,7 @@ async function redeemAll({
     }
     missing += Math.max(0, toAgorot(l.amount) - toAgorot(rec.approved));
     records.push(rec);
+    onRecord(i, rec);
   }
   return { records, missing: fromAgorot(missing) };
 }
