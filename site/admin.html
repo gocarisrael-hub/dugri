@@ -1147,6 +1147,13 @@
           <div id="e-pay-body"></div>
         </fieldset>
 
+        <!-- BUYME gift vouchers (Multipass) on this order: what each took, and the
+             owner's cancel / credit (js/gift-voucher-admin.js). Owner key only. -->
+        <fieldset id="e-gift" data-testid="e-gift" data-money hidden>
+          <legend>שוברי מתנה (BUYME)</legend>
+          <div id="e-gift-body"></div>
+        </fieldset>
+
         <fieldset>
           <!-- HOW MANY the order may hold is the DECK's number (one photo per
                player, 4 to 16), not a fixed four — so the legend does not name one.
@@ -1215,6 +1222,7 @@
       // (the Hebrew design/colour NAME, plus the design's generator theme).
       import { DESIGNS, MAIN_COLORS } from './js/designs.js';
       import { paymentCharges, findByPaymentRef } from './js/payment-refs.js';
+      import { renderGiftVouchers } from './js/gift-voucher-admin.js';
       import { markStaff } from './js/friend-bar.js';
 
       const key = new URLSearchParams(location.search).get('key') || '';
@@ -2205,6 +2213,7 @@
         renderExtraInputs(el('e-theme').value, c.extra_fields || {});
 
         renderPaymentRefs(c);
+        renderGiftVouchers(el('e-gift'), el('e-gift-body'), c, { key });
         const order = c.order || null;
         el('e-order-none').hidden = !!order;
         for (const id of [

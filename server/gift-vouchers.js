@@ -274,6 +274,168 @@ function redeemedTotal(records) {
   return fromAgorot(Math.max(0, a));
 }
 
+// --- admin: cancel, credit, report -------------------------------------------
+
+// What a redeemed voucher can still be given back: what it took, less every
+// credit since. Zero once cancelled.
+function remainingOf(rec) {
+  if (!rec || rec.status === 'cancelled') return 0;
+  let a = toAgorot(rec.approved || 0);
+  for (const f of rec.refunds || []) a -= toAgorot(f.amount || 0);
+  return fromAgorot(Math.max(0, a));
+}
+
+const refundSum = (rec) => (rec.refunds || []).reduce((s, f) => s + toAgorot(f.amount || 0), 0);
+
+// A credit that came back, written onto the record at the moment it is known.
+// The remaining amount is judged HERE, from the record as it now stands, not from
+// what the request read before its await. A credit past what was taken is kept
+// (the money moved) and flagged, never hidden.
+function applyRefund(rec, refund) {
+  rec.refunds = [...(rec.refunds || []), refund];
+  const back = refundSum(rec);
+  const took = toAgorot(rec.approved || 0);
+  if (back > took) rec.over_refunded = true;
+  if (back >= took) {
+    rec.status = 'cancelled';
+    rec.cancelled_at = rec.cancelled_at || refund.at;
+    rec.cancel_method = rec.cancel_method || 'credit';
+  } else {
+    rec.status = 'partially_refunded';
+  }
+}
+
+// A DeleteTransaction that went through: the whole redemption is undone.
+function applyDelete(rec, at) {
+  rec.status = 'cancelled';
+  rec.cancelled_at = at;
+  rec.cancel_method = 'delete';
+}
+
+// What actually went back to the voucher: all of it for a delete, otherwise the
+// sum of the credits as recorded (which can pass what was taken; see applyRefund).
+function refundedOf(rec) {
+  if (rec.cancel_method === 'delete') return Number(rec.approved || 0);
+  return fromAgorot(refundSum(rec));
+}
+
+// The owner retypes the full voucher number for a credit (the order keeps only the
+// last four). It must be the same voucher.
+function codeMatches(code, rec) {
+  return !!code && !!rec && String(code).slice(-4) === String(rec.last4);
+}
+
+const STATUS_LABELS = {
+  redeemed: 'מומש',
+  partially_refunded: 'זוכה חלקית',
+  cancelled: 'בוטל',
+  refused: 'נדחה',
+  unknown: 'לא ידוע',
+  not_attempted: 'לא נוסה',
+};
+
+// One row per redemption that took money, in the month it was redeemed (Israel
+// time). `orderRef` names the order; `israelMonth` turns an ISO time into YYYY-MM.
+function reportRows(collections, month, { orderRef, israelMonth }) {
+  const rows = [];
+  for (const c of collections || []) {
+    for (const r of (c.order && c.order.gift_vouchers) || []) {
+      if (!r.redeemed_at || !(Number(r.approved) > 0)) continue;
+      if (israelMonth(r.redeemed_at) !== month) continue;
+      rows.push({
+        redeemed_at: r.redeemed_at,
+        order_no: orderRef(c),
+        collection_id: c.id,
+        pos_tran_id: r.pos_tran_id || '',
+        mltp_tx_id: r.mltp_tx_id || '',
+        last4: r.last4,
+        amount: Number(r.approved),
+        refunded: refundedOf(r),
+        over_refunded: !!r.over_refunded,
+        company_id: r.company_id == null ? '' : r.company_id,
+        status: r.status,
+      });
+    }
+  }
+  rows.sort((a, b) => (a.redeemed_at < b.redeemed_at ? -1 : 1));
+  // Totals per CompanyId: Multipass's settlement is separated by company.
+  const byCompany = {};
+  for (const r of rows) {
+    const k = String(r.company_id);
+    const t = (byCompany[k] = byCompany[k] || {
+      company_id: r.company_id,
+      count: 0,
+      amount: 0,
+      refunded: 0,
+    });
+    t.count += 1;
+    t.amount = fromAgorot(toAgorot(t.amount) + toAgorot(r.amount));
+    t.refunded = fromAgorot(toAgorot(t.refunded) + toAgorot(r.refunded));
+  }
+  return { month, rows, companies: Object.values(byCompany) };
+}
+
+function csvCell(v) {
+  const s = v == null ? '' : String(v);
+  // A leading = + - @ (or a tab or carriage return before one) would run as a
+  // formula in a spreadsheet.
+  const safe = /^[=+\-@\t\r]/.test(s) ? "'" + s : s;
+  return /[",\n\r]/.test(safe) ? '"' + safe.replace(/"/g, '""') + '"' : safe;
+}
+
+// "YYYY-MM-DD HH:mm", Israel time: the same clock the month filter uses, so a row
+// late on the last night of a month carries the date it is filed under.
+function israelDateTime(iso) {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Jerusalem',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    })
+      .formatToParts(new Date(iso))
+      .map((p) => [p.type, p.value])
+  );
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
+}
+
+function reportCsv(report) {
+  const head = [
+    'תאריך מימוש',
+    'מספר הזמנה',
+    'PosTranId',
+    'MltpTransactionId',
+    '4 ספרות',
+    'סכום',
+    'זוכה',
+    'CompanyId',
+    'סטטוס',
+  ];
+  const lines = [head.map(csvCell).join(',')];
+  for (const r of report.rows) {
+    lines.push(
+      [
+        israelDateTime(r.redeemed_at),
+        r.order_no,
+        r.pos_tran_id,
+        r.mltp_tx_id,
+        "'" + r.last4,
+        r.amount,
+        r.refunded,
+        r.company_id,
+        (STATUS_LABELS[r.status] || r.status) + (r.over_refunded ? ' (זוכה יותר מהמימוש)' : ''),
+      ]
+        .map(csvCell)
+        .join(',')
+    );
+  }
+  // BOM, so Excel reads the Hebrew as UTF-8.
+  return '\ufeff' + lines.join('\r\n') + '\r\n';
+}
+
 module.exports = {
   makeAttemptBlock,
   allocate,
@@ -283,4 +445,13 @@ module.exports = {
   redeemOne,
   redeemAll,
   redeemedTotal,
+  remainingOf,
+  applyRefund,
+  applyDelete,
+  refundedOf,
+  israelDateTime,
+  codeMatches,
+  reportRows,
+  reportCsv,
+  STATUS_LABELS,
 };
