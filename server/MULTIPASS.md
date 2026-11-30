@@ -3,7 +3,7 @@
 Buyers pay with BUYME gift vouchers, which run on Multipass. A voucher can pay the
 whole order, or part of it with the rest charged by card through Tranzila. The
 client is `server/multipass.js`; the checkout is described under "At checkout".
-Admin cancel and credit, and the monthly report, come in a later PR.
+Admin cancel and credit, and the monthly report: "The owner's side" below.
 
 Source: "Multipass Standard POS WS Interface", 08/05/2023,
 https://wssec1.mltp.co.il/Docs/MultipassWebApi.pdf (read in full 2026-11-30).
@@ -182,11 +182,36 @@ automatically (open item below), every order paid partly or wholly by voucher
 sends the owner an alert with the order, the voucher and card amounts, and each
 `MltpTransactionId`, so she can issue the invoice by hand.
 
+## The owner's side
+
+In the order dialog on the orders page (`site/js/gift-voucher-admin.js`, owner key
+only; the staff key gets neither the section nor the routes):
+
+- each voucher on the order: last four digits, amount, status, date,
+  `MltpTransactionId`, `PosTranId`, `CompanyId`, and any credits;
+- **ביטול שובר**: the whole amount back with `DeleteTransaction`
+  (`POST /api/admin/collections/:id/gift/:n/cancel`). Refused by Multipass, or
+  after a partial credit (a delete would return that part twice), it asks for the
+  full number and credits what is left instead;
+- **זיכוי שובר**: part of it back (`…/gift/:n/credit`, `{ code, amount }`), never
+  more than was taken less earlier credits;
+- an **interrupted** redemption shows the attempt in flight and what Multipass
+  said about it at boot, and takes her ruling (`…/gift/resolve`).
+
+A cancel or credit whose answer never comes is not followed by a second call:
+it is noted on the record (`unknown_ops`) and she checks in Multipass first.
+
+The **monthly report** is on the revenue page (`site/admin-revenue.html`,
+`GET /api/admin/gift-vouchers/report?month=YYYY-MM`, `&format=csv` for the file):
+one row per redemption in the Israel month it happened, totals by `CompanyId`
+(Multipass's settlement is separated by company), and what went back. BUYME's
+20% fee is on the voucher amount only.
+
 ## Giving money back without the full code (decided, and a possible change)
 
 A cancel is `DeleteTransaction` and needs only `MltpTransactionId`. A partial
 credit, and the fallback when a cancel is refused, are a negative `AddTransaction`,
-which needs the FULL voucher number, and the order keeps only the last four. In the admin (the next PR)
+which needs the FULL voucher number, and the order keeps only the last four. In the admin
 (the integrator's decision, 2026-11-30) the owner types the full number in for those;
 it is checked against the last four, sent once and never stored.
 

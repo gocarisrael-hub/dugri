@@ -312,6 +312,49 @@
             </table>
           </div>
         </section>
+        <!-- BUYME gift vouchers (Multipass): what each voucher took, by the month it
+             was redeemed, for matching BUYME's payments (net + 68) and their 20%
+             fee, which is charged on the voucher amount only. Separated by
+             CompanyId, as Multipass require. -->
+        <section id="giftSec" data-testid="gift-report">
+          <h2>שוברי מתנה (BUYME)</h2>
+          <div class="sub">
+            כל מימוש לפי תאריך המימוש. העמלה ל-BUYME מחושבת רק מסכום השובר, לא מהחלק ששולם באשראי.
+          </div>
+          <div class="panel">
+            <label
+              >חודש: <input type="month" id="giftMonth" data-testid="gift-month" dir="ltr"
+            /></label>
+            <a id="giftCsv" data-testid="gift-csv" href="#" download>ייצוא CSV</a>
+            <table id="giftCompanies" data-testid="gift-companies">
+              <thead>
+                <tr>
+                  <th>CompanyId</th>
+                  <th>מימושים</th>
+                  <th>סכום ₪</th>
+                  <th>זוכה ₪</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+            <table id="giftRows" data-testid="gift-rows">
+              <thead>
+                <tr>
+                  <th>תאריך מימוש</th>
+                  <th>הזמנה</th>
+                  <th>PosTranId</th>
+                  <th>MltpTransactionId</th>
+                  <th>4 ספרות</th>
+                  <th>סכום ₪</th>
+                  <th>CompanyId</th>
+                  <th>סטטוס</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+            <div class="sub" id="giftNone" hidden>אין מימושי שוברים בחודש הזה.</div>
+          </div>
+        </section>
         <div class="sub" id="footnote" style="margin-top: 22px"></div>
       </div>
     </div>
@@ -671,6 +714,69 @@
         }
       }
       load();
+
+      // --- BUYME gift vouchers ----------------------------------------------
+      const GIFT_STATUS = {
+        redeemed: 'מומש',
+        partially_refunded: 'זוכה חלקית',
+        cancelled: 'בוטל',
+      };
+      const giftMonth = $('giftMonth');
+      function cell(tr, text) {
+        const td = document.createElement('td');
+        td.textContent = text == null ? '' : String(text);
+        tr.appendChild(td);
+      }
+      async function loadGift() {
+        if (!key) return;
+        const month = giftMonth.value;
+        const q = '?key=' + encodeURIComponent(key) + (month ? '&month=' + month : '');
+        $('giftCsv').href = '/api/admin/gift-vouchers/report' + q + '&format=csv';
+        try {
+          const res = await fetch('/api/admin/gift-vouchers/report' + q);
+          if (!res.ok) throw new Error(String(res.status));
+          const data = await res.json();
+          if (!giftMonth.value) {
+            giftMonth.value = data.month;
+            $('giftCsv').href =
+              '/api/admin/gift-vouchers/report?key=' +
+              encodeURIComponent(key) +
+              '&month=' +
+              data.month +
+              '&format=csv';
+          }
+          const rows = $('giftRows').tBodies[0];
+          const comps = $('giftCompanies').tBodies[0];
+          rows.textContent = '';
+          comps.textContent = '';
+          for (const r of data.rows) {
+            const tr = document.createElement('tr');
+            cell(tr, new Date(r.redeemed_at).toLocaleString('he-IL'));
+            cell(tr, r.order_no);
+            cell(tr, r.pos_tran_id);
+            cell(tr, r.mltp_tx_id);
+            cell(tr, r.last4);
+            cell(tr, r.amount);
+            cell(tr, r.company_id);
+            cell(tr, GIFT_STATUS[r.status] || r.status);
+            rows.appendChild(tr);
+          }
+          for (const t of data.companies) {
+            const tr = document.createElement('tr');
+            cell(tr, t.company_id);
+            cell(tr, t.count);
+            cell(tr, t.amount);
+            cell(tr, t.refunded);
+            comps.appendChild(tr);
+          }
+          $('giftNone').hidden = data.rows.length > 0;
+        } catch {
+          $('giftNone').hidden = false;
+          $('giftNone').textContent = 'שגיאה בטעינת השוברים.';
+        }
+      }
+      giftMonth.addEventListener('change', loadGift);
+      loadGift();
     </script>
   </body>
 </html>

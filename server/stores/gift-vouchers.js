@@ -127,6 +127,18 @@ function giftVouchersBlock({ _db, saveDb, uid, nowIso, now = () => Date.now() })
       return true;
     },
 
+    // One redemption record on the order, changed in place (admin cancel and
+    // credit). `fn(rec)` mutates it; saved in one write. False when absent.
+    updateGiftRecord(cid, n, fn) {
+      const c = _db.collections.find((x) => x.id === cid);
+      const rec =
+        c && c.order && Array.isArray(c.order.gift_vouchers) ? c.order.gift_vouchers[n] : null;
+      if (!rec) return false;
+      fn(rec);
+      saveDb();
+      return true;
+    },
+
     // A redemption run starts: the card charge of a mixed order has settled
     // (`card` set), or the vouchers cover everything (`card` null). Refused while
     // another run on the order is still going, so two requests can never redeem

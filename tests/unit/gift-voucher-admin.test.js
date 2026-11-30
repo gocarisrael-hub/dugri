@@ -1,0 +1,352 @@
+// @vitest-environment node
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import os from 'node:os';
+import fs from 'node:fs';
+import { TextDecoder } from 'node:util';
+
+// The owner's side of BUYME gift vouchers (server/routes/gift-vouchers.js): cancel
+// (DeleteTransaction, falling back to a full credit that needs the full voucher
+// number), partial credit, the monthly report and its CSV, and the staff key kept
+// out. Multipass is an in-memory fake; redemption records are seeded directly.
+const require = createRequire(import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const serverDir = path.join(__dirname, '..', '..', 'server');
+const realFetch = globalThis.fetch;
+
+const MP_URL = 'https://mp.test.example/GenericTransactionsService.asmx';
+const ENV = {
+  ADMIN_KEY: 'owner-key',
+  STAFF_KEY: 'staff-key',
+  MULTIPASS_URL: MP_URL,
+  MULTIPASS_ORG_ID: '44',
+  MULTIPASS_USER: 'pos-user',
+  MULTIPASS_PASSWORD: 'pw-secret',
+  MULTIPASS_POS_ID: '11281',
+  MULTIPASS_TIMEOUT_MS: '200',
+};
+
+let app;
+let db;
+let mpLib;
+let rules;
+let server;
+let base;
+
+const mp = { calls: [], deleteRefuses: false, hang: false, tx: 5000 };
+const field = (xml, n) => mpLib.readTag(xml, n);
+const soap = (m, inner) =>
+  `<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><${m}Response><${m}Result>${inner}</${m}Result></${m}Response></soap:Body></soap:Envelope>`;
+function answer(body, action) {
+  const m = action.replace(/"/g, '').split('/').pop();
+  mp.calls.push({
+    m,
+    code: field(body, 'CardCode'),
+    sum: field(body, 'TranSum'),
+    id: field(body, 'TransactionId'),
+  });
+  if (m === 'DeleteTransaction') {
+    if (mp.deleteRefuses)
+      return soap(m, '<ResultId>14</ResultId><ErrorMessage>לא ניתן לבטל</ErrorMessage>');
+    return soap(
+      m,
+      `<ResultId>0</ResultId><MltpTransactionId>${field(body, 'TransactionId')}</MltpTransactionId>`
+    );
+  }
+  if (m === 'AddTransaction') {
+    return soap(
+      m,
+      `<ResultId>0</ResultId><ApprovedSum>${field(body, 'TranSum')}</ApprovedSum><MltpTransactionId>${++mp.tx}</MltpTransactionId><CompanyId>1006</CompanyId>`
+    );
+  }
+  throw new Error('fake: ' + m);
+}
+
+beforeAll(async () => {
+  process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'dugri-gift-admin-'));
+  Object.assign(process.env, ENV);
+  for (const f of ['db.js', 'settings.js', 'multipass.js', 'index.js']) {
+    const p = require.resolve(path.join(serverDir, f));
+    if (require.cache[p]) delete require.cache[p];
+  }
+  // pdf orders, as the store sells them (off by default in the registry).
+  require(path.join(serverDir, 'settings.js')).set('pricing', 'pdf_enabled', true);
+  db = require(path.join(serverDir, 'db.js'));
+  mpLib = require(path.join(serverDir, 'multipass.js'));
+  rules = require(path.join(serverDir, 'gift-vouchers.js'));
+  app = require(path.join(serverDir, 'index.js'));
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url, opts) => {
+      if (String(url) !== MP_URL) throw new Error('unexpected fetch ' + url);
+      if (mp.hang) {
+        mp.hang = false;
+        return new Promise((_, reject) =>
+          opts.signal.addEventListener('abort', () =>
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          )
+        );
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => answer(String(opts.body), opts.headers.SOAPAction),
+      };
+    })
+  );
+  await new Promise((resolve) => {
+    server = app.listen(0, () => {
+      base = 'http://127.0.0.1:' + server.address().port;
+      resolve();
+    });
+  });
+});
+
+afterAll(() => {
+  vi.unstubAllGlobals();
+  if (server) server.close();
+  for (const k of Object.keys(ENV)) delete process.env[k];
+});
+
+beforeEach(() => {
+  mp.calls = [];
+  mp.deleteRefuses = false;
+  mp.hang = false;
+});
+
+const CODE = '101614724667';
+function paidOrder(approved = 79, redeemedAt = '2026-12-01T10:00:00.000Z') {
+  const c = db.createCollection('אדמין');
+  expect(db.setOrder(c.id, c.owner_token, { version: 'pdf' })).not.toHaveProperty('error');
+  db.recordGiftRedemptions(c.id, [
+    {
+      last4: CODE.slice(-4),
+      requested: approved,
+      approved,
+      mltp_tx_id: '3639770',
+      pos_tran_id: 'DG-1-abc123-1-1',
+      company_id: 1006,
+      status: 'redeemed',
+      redeemed_at: redeemedAt,
+      cancelled_at: null,
+      refunds: [],
+    },
+  ]);
+  db.markPaid(c.id, { method: 'gift', charged_total: 0 });
+  return c;
+}
+async function post(p, body, key = ENV.ADMIN_KEY) {
+  const res = await realFetch(base + p + '?key=' + key, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+  return { status: res.status, body: await res.json().catch(() => ({})) };
+}
+const rec = (c) => db.getCollection(c.id).order.gift_vouchers[0];
+
+describe('cancel', () => {
+  it('gives the whole amount back with DeleteTransaction, by Multipass transaction id only', async () => {
+    const c = paidOrder();
+    const r = await post(`/api/admin/collections/${c.id}/gift/0/cancel`);
+    expect(r.status).toBe(200);
+    expect(mp.calls).toEqual([{ m: 'DeleteTransaction', code: null, sum: null, id: '3639770' }]);
+    expect(rec(c)).toMatchObject({ status: 'cancelled', cancel_method: 'delete' });
+    expect(rules.remainingOf(rec(c))).toBe(0);
+  });
+
+  it('when Multipass refuse to cancel, asks for the full number, then credits the whole amount', async () => {
+    const c = paidOrder();
+    mp.deleteRefuses = true;
+    const r = await post(`/api/admin/collections/${c.id}/gift/0/cancel`);
+    expect(r.status).toBe(409);
+    expect(r.body).toMatchObject({ error: 'needs_code', remaining: 79 });
+    expect(rec(c).status).toBe('redeemed');
+
+    const r2 = await post(`/api/admin/collections/${c.id}/gift/0/cancel`, { code: CODE });
+    expect(r2.status).toBe(200);
+    expect(mp.calls.at(-1)).toMatchObject({ m: 'AddTransaction', code: CODE, sum: '-7900' });
+    expect(rec(c)).toMatchObject({ status: 'cancelled', cancel_method: 'credit' });
+    // The number she typed is not kept anywhere.
+    expect(JSON.stringify(db.getCollection(c.id))).not.toContain(CODE);
+  });
+
+  it('a second cancel has nothing to give back', async () => {
+    const c = paidOrder();
+    await post(`/api/admin/collections/${c.id}/gift/0/cancel`);
+    expect((await post(`/api/admin/collections/${c.id}/gift/0/cancel`)).status).toBe(409);
+  });
+
+  // A credit already went back, so deleting the original would return it twice.
+  it('after a partial credit, cancel is a credit for the rest, never a delete', async () => {
+    const c = paidOrder();
+    await post(`/api/admin/collections/${c.id}/gift/0/credit`, { code: CODE, amount: 30 });
+    const r = await post(`/api/admin/collections/${c.id}/gift/0/cancel`);
+    expect(r.body).toMatchObject({ error: 'needs_code', remaining: 49 });
+    expect(mp.calls.some((x) => x.m === 'DeleteTransaction')).toBe(false);
+  });
+
+  it('an unanswered cancel is not followed by anything, and is marked for checking', async () => {
+    const c = paidOrder();
+    mp.hang = true;
+    const r = await post(`/api/admin/collections/${c.id}/gift/0/cancel`);
+    expect(r).toMatchObject({ status: 502, body: { error: 'unknown' } });
+    expect(rec(c).status).toBe('redeemed');
+    expect(rec(c).unknown_ops).toEqual([expect.objectContaining({ kind: 'cancel' })]);
+  });
+});
+
+describe('partial credit', () => {
+  it('needs the same voucher: the last four digits must match', async () => {
+    const c = paidOrder();
+    const r = await post(`/api/admin/collections/${c.id}/gift/0/credit`, {
+      code: '101614729999',
+      amount: 10,
+    });
+    expect(r.body.error).toBe('code_mismatch');
+    expect(mp.calls).toHaveLength(0);
+  });
+
+  it('gives part back, and never more than was taken less earlier credits', async () => {
+    const c = paidOrder();
+    const r = await post(`/api/admin/collections/${c.id}/gift/0/credit`, {
+      code: CODE,
+      amount: 30,
+    });
+    expect(r.status).toBe(200);
+    expect(mp.calls[0]).toMatchObject({ m: 'AddTransaction', sum: '-3000' });
+    expect(rec(c)).toMatchObject({
+      status: 'partially_refunded',
+      refunds: [expect.objectContaining({ amount: 30 })],
+    });
+
+    const over = await post(`/api/admin/collections/${c.id}/gift/0/credit`, {
+      code: CODE,
+      amount: 49.01,
+    });
+    expect(over.body).toMatchObject({ error: 'amount', max: 49 });
+    const rest = await post(`/api/admin/collections/${c.id}/gift/0/credit`, {
+      code: CODE,
+      amount: 49,
+    });
+    expect(rest.status).toBe(200);
+    expect(rec(c).status).toBe('cancelled');
+  });
+
+  it('an unanswered credit is not recorded as money back', async () => {
+    const c = paidOrder();
+    mp.hang = true;
+    const r = await post(`/api/admin/collections/${c.id}/gift/0/credit`, {
+      code: CODE,
+      amount: 10,
+    });
+    expect(r.body.error).toBe('unknown');
+    expect(rec(c).refunds).toEqual([]);
+    expect(rec(c).unknown_ops[0]).toMatchObject({ kind: 'credit', amount: 10 });
+  });
+});
+
+describe('the staff key', () => {
+  it('cannot cancel, credit or read the report', async () => {
+    const c = paidOrder();
+    expect(
+      (await post(`/api/admin/collections/${c.id}/gift/0/cancel`, {}, ENV.STAFF_KEY)).status
+    ).toBe(403);
+    expect(
+      (await post(`/api/admin/collections/${c.id}/gift/0/credit`, {}, ENV.STAFF_KEY)).status
+    ).toBe(403);
+    const res = await realFetch(base + '/api/admin/gift-vouchers/report?key=' + ENV.STAFF_KEY);
+    expect(res.status).toBe(403);
+    expect(mp.calls).toHaveLength(0);
+  });
+
+  it('does not see the gift records on an order', () => {
+    const c = paidOrder();
+    const staff = require(path.join(serverDir, 'vouchers.js')).collectionForStaff(
+      db.getCollection(c.id)
+    );
+    expect(staff.order.gift_vouchers).toBeUndefined();
+    expect(staff.order.gift_settle).toBeUndefined();
+  });
+});
+
+describe('the monthly report', () => {
+  it('lists each redemption in its Israel month, totals by CompanyId, and exports CSV', async () => {
+    // 23:30 UTC on 31 Jan is 1 Feb in Israel.
+    const feb = paidOrder(120, '2027-01-31T23:30:00.000Z');
+    paidOrder(50, '2027-01-15T10:00:00.000Z');
+    const res = await realFetch(
+      base + '/api/admin/gift-vouchers/report?month=2027-02&key=' + ENV.ADMIN_KEY
+    );
+    const data = await res.json();
+    expect(data.month).toBe('2027-02');
+    expect(data.rows).toEqual([
+      expect.objectContaining({
+        order_no: db.orderRef(db.getCollection(feb.id)),
+        amount: 120,
+        last4: '4667',
+        company_id: 1006,
+        status: 'redeemed',
+      }),
+    ]);
+    expect(data.companies).toEqual([{ company_id: 1006, count: 1, amount: 120, refunded: 0 }]);
+
+    const csv = await realFetch(
+      base + '/api/admin/gift-vouchers/report?month=2027-02&format=csv&key=' + ENV.ADMIN_KEY
+    );
+    expect(csv.headers.get('content-type')).toMatch(/text\/csv/);
+    expect(csv.headers.get('content-disposition')).toContain('buyme-vouchers-2027-02.csv');
+    // Read the bytes: text() decodes UTF-8 and silently drops a leading BOM.
+    const bytes = new Uint8Array(await csv.arrayBuffer());
+    expect([...bytes.slice(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+    const text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
+    const lines = text.trim().split('\r\n');
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toContain("'4667");
+    expect(lines[1]).toContain('120');
+    expect(text).not.toContain(CODE);
+  });
+
+  it('a cancelled redemption shows what went back', () => {
+    const r = rules.reportRows(
+      [
+        {
+          id: 'x',
+          order: {
+            gift_vouchers: [
+              {
+                approved: 50,
+                redeemed_at: '2027-03-02T10:00:00Z',
+                status: 'cancelled',
+                refunds: [],
+                last4: '1111',
+              },
+            ],
+          },
+        },
+      ],
+      '2027-03',
+      { orderRef: () => 'DG-9', israelMonth: (iso) => iso.slice(0, 7) }
+    );
+    expect(r.rows[0]).toMatchObject({ amount: 50, refunded: 50 });
+  });
+
+  it('a CSV cell that starts like a formula is defused', () => {
+    const csv = rules.reportCsv({
+      rows: [
+        {
+          redeemed_at: 'x',
+          order_no: '=HYPERLINK(1)',
+          last4: '1',
+          amount: 1,
+          refunded: 0,
+          company_id: '',
+          status: 'redeemed',
+        },
+      ],
+    });
+    expect(csv).toContain("'=HYPERLINK(1)");
+  });
+});

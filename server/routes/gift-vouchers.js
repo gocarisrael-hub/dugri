@@ -222,4 +222,172 @@ function registerGiftResolve(app, { requireAdmin, db }) {
   });
 }
 
-module.exports = { registerGiftVouchers, registerGiftResolve, COPY_KEYS };
+// --- the owner's side: cancel, credit, the monthly report ---------------------
+//
+//   POST /api/admin/collections/:id/gift/:n/cancel  { code? }          → { record }
+//   POST /api/admin/collections/:id/gift/:n/credit  { code, amount }   → { record }
+//   GET  /api/admin/gift-vouchers/report?month=YYYY-MM[&format=csv]
+//
+// Owner key only: the staff key cannot reach these (STAFF_ALLOWED in index.js).
+//
+// CANCEL gives the whole amount back with DeleteTransaction, which needs only
+// Multipass's transaction id. If Multipass REFUSES it (a cancel is no longer
+// possible, say after the day closed), the same result is a negative
+// AddTransaction for what is left, and that needs the FULL voucher number, which
+// the order no longer keeps (only its last four). So the refusal answers
+// `needs_code`, and the owner types the number in; it is checked against the last
+// four, used for that one call, and never stored. A partial CREDIT works the same
+// way. A call whose outcome is unknown (a timeout) is never followed by a second
+// one: the owner is told to check in Multipass first.
+function registerGiftVoucherAdmin(
+  app,
+  { requireAdmin, db, multipass, rules, crypto, israelMonth }
+) {
+  function find(req, res) {
+    const c = db.getCollection(req.params.id);
+    const n = Number(req.params.n);
+    const rec =
+      c && c.order && Array.isArray(c.order.gift_vouchers) ? c.order.gift_vouchers[n] : null;
+    if (!rec || !Number.isInteger(n)) {
+      res.status(404).json({ error: 'no such voucher' });
+      return null;
+    }
+    if (!['redeemed', 'partially_refunded'].includes(rec.status) || !(rules.remainingOf(rec) > 0)) {
+      res.status(409).json({ error: 'nothing to give back', record: rec });
+      return null;
+    }
+    return { c, n, rec };
+  }
+
+  const refId = (c, n, kind) =>
+    db.orderRef(c) + '-' + kind + (n + 1) + '-' + crypto.randomBytes(3).toString('hex');
+
+  // A negative AddTransaction of `amount` ₪ onto this voucher, recorded.
+  async function credit(res, { c, n, rec }, code, amount, { cancelling = false } = {}) {
+    const cardCode = multipass.normalizeCode(code);
+    if (!cardCode || !rules.codeMatches(cardCode, rec)) {
+      return res.status(400).json({ error: 'code_mismatch' });
+    }
+    const max = rules.remainingOf(rec);
+    const amt = rules.cleanAmount(amount, max);
+    if (amt == null) return res.status(400).json({ error: 'amount', max });
+    const posTranId = refId(c, n, cancelling ? 'x' : 'r');
+    let r;
+    try {
+      r = await multipass.refund({ cardCode, posTranId, amount: amt });
+    } catch (e) {
+      console.error(
+        '[gift-voucher] ' + db.orderRef(c) + ': credit outcome unknown: ' + ((e && e.message) || e)
+      );
+      db.updateGiftRecord(c.id, n, (x) => {
+        x.unknown_ops = [
+          ...(x.unknown_ops || []),
+          { kind: 'credit', pos_tran_id: posTranId, amount: amt, at: new Date().toISOString() },
+        ];
+      });
+      return res.status(502).json({ error: 'unknown', pos_tran_id: posTranId });
+    }
+    if (!r.ok) {
+      return res
+        .status(400)
+        .json({ error: 'refused', message: String(r.error || '').slice(0, 200) });
+    }
+    const back = Math.abs(Number(r.approved) || 0);
+    db.updateGiftRecord(c.id, n, (x) => {
+      x.refunds = [
+        ...(x.refunds || []),
+        {
+          amount: back,
+          mltp_tx_id: r.mltpTransactionId,
+          pos_tran_id: posTranId,
+          at: new Date().toISOString(),
+        },
+      ];
+      if (rules.remainingOf(x) <= 0) {
+        x.status = 'cancelled';
+        x.cancelled_at = new Date().toISOString();
+        x.cancel_method = 'credit';
+      } else {
+        x.status = 'partially_refunded';
+      }
+    });
+    res.json({ record: db.getCollection(c.id).order.gift_vouchers[n], approved: back });
+  }
+
+  app.post('/api/admin/collections/:id/gift/:n/cancel', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const f = find(req, res);
+    if (!f) return;
+    const b = req.body || {};
+    // With the number typed in: the full credit for what is left.
+    if (b.code) return credit(res, f, b.code, rules.remainingOf(f.rec), { cancelling: true });
+    // A credit already went back on this one, so deleting the original would
+    // return that part twice: only a credit for the rest is right.
+    if ((f.rec.refunds || []).length) {
+      return res.status(409).json({ error: 'needs_code', remaining: rules.remainingOf(f.rec) });
+    }
+    let r;
+    try {
+      r = await multipass.deleteTransaction(f.rec.mltp_tx_id);
+    } catch (e) {
+      console.error(
+        '[gift-voucher] ' +
+          db.orderRef(f.c) +
+          ': cancel outcome unknown: ' +
+          ((e && e.message) || e)
+      );
+      db.updateGiftRecord(f.c.id, f.n, (x) => {
+        x.unknown_ops = [
+          ...(x.unknown_ops || []),
+          { kind: 'cancel', at: new Date().toISOString() },
+        ];
+      });
+      return res.status(502).json({ error: 'unknown' });
+    }
+    if (!r.ok) {
+      return res.status(409).json({
+        error: 'needs_code',
+        remaining: rules.remainingOf(f.rec),
+        message: String(r.error || '').slice(0, 200),
+      });
+    }
+    db.updateGiftRecord(f.c.id, f.n, (x) => {
+      x.status = 'cancelled';
+      x.cancelled_at = new Date().toISOString();
+      x.cancel_method = 'delete';
+    });
+    res.json({ record: db.getCollection(f.c.id).order.gift_vouchers[f.n] });
+  });
+
+  app.post('/api/admin/collections/:id/gift/:n/credit', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const f = find(req, res);
+    if (!f) return;
+    const b = req.body || {};
+    return credit(res, f, b.code, b.amount);
+  });
+
+  app.get('/api/admin/gift-vouchers/report', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const month = /^\d{4}-\d{2}$/.test(String(req.query.month || ''))
+      ? String(req.query.month)
+      : israelMonth(new Date().toISOString());
+    const report = rules.reportRows(db.listAllCollections(), month, {
+      orderRef: db.orderRef,
+      israelMonth,
+    });
+    if (req.query.format === 'csv') {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="buyme-vouchers-${month}.csv"`);
+      return res.send(rules.reportCsv(report));
+    }
+    res.json(report);
+  });
+}
+
+module.exports = {
+  registerGiftVouchers,
+  registerGiftResolve,
+  registerGiftVoucherAdmin,
+  COPY_KEYS,
+};

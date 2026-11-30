@@ -302,6 +302,10 @@ function collectionForStaff(c) {
   delete order.coupon_source;
   delete order.voucher_restored;
   delete order.commission;
+  // BUYME gift vouchers (server/stores/gift-vouchers.js): what paid, and what
+  // can be given back, is the owner's.
+  delete order.gift_vouchers;
+  delete order.gift_settle;
   if (order.shipping)
     order.shipping = { ...order.shipping, pelecard: strip(order.shipping.pelecard) };
   return { ...c, order };

@@ -2785,6 +2785,15 @@ const giftVouchers = giftVoucherRoutes.registerGiftVouchers(app, {
   positiveNumber,
 });
 giftVoucherRoutes.registerGiftResolve(app, { requireAdmin, db });
+// …and the owner's side: cancel, credit, the monthly report (owner key only).
+giftVoucherRoutes.registerGiftVoucherAdmin(app, {
+  requireAdmin,
+  db,
+  multipass,
+  rules: giftRules,
+  crypto,
+  israelMonth: revenue.israelMonth,
+});
 
 // Agent A: partner voucher pools (a reseller's single-use codes), in
 // server/routes/vouchers.js.
@@ -4497,7 +4506,7 @@ async function settleInterrupted(cid) {
         } else {
           suggestion = { known: false, note: 'last operation is not ours' };
         }
-      } catch (e) {
+      } catch {
         suggestion = { known: false, note: 'lookup failed' };
       }
     }
