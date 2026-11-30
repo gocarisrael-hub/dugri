@@ -201,7 +201,25 @@ function row(c, rec, n, key, rerender) {
           r.json.remaining +
           ' ₪) כזיכוי.' +
           (r.json.message ? ' (' + r.json.message + ')' : '');
-        return codeForm({ withAmount: false, op: 'cancel', label: 'החזרת כל הסכום לשובר' });
+        codeForm({ withAmount: false, op: 'cancel', label: 'החזרת כל הסכום לשובר' });
+        if (r.json.recheck) {
+          // Her earlier "did not land" on a lost cancel may have been wrong, and then
+          // Multipass refused this one because it is ALREADY cancelled: crediting now
+          // would give the money back a second time.
+          const warn = document.createElement('div');
+          warn.className = 'gift-warn';
+          warn.dataset.testid = 'gift-recheck-warning';
+          warn.setAttribute('role', 'alert');
+          warn.textContent =
+            'רגע לפני הזיכוי: קודם סימנתם שביטול קודם של השובר הזה "לא בוצע". אם הוא כן בוצע, ' +
+            'מולטיפאס דוחים עכשיו כי השובר כבר מבוטל, וזיכוי יחזיר את הכסף פעם שנייה. ' +
+            'בדקו בפורטל של מולטיפאס את העסקה ' +
+            (rec.mltp_tx_id || '') +
+            ' לפני שממשיכים.';
+          const form = sec.querySelector('[data-testid="gift-code-form"]');
+          (form || sec).prepend(warn);
+        }
+        return;
       }
       fail(r);
     };

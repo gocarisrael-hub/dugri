@@ -210,6 +210,12 @@ as `needs_code`, which credits the whole amount a second time. A credit's
 remaining amount is judged when its answer is written, and a credit past what
 was taken is kept and flagged (`over_refunded`), never hidden.
 
+The one road to a double refund left is a wrong ruling: an unanswered cancel
+ruled "did not land" that DID land. The next cancel is then refused by Multipass
+(already cancelled) and asks for the full number to credit, so on a voucher with
+such a ruling that answer carries `recheck: true` and the page shows a warning to
+check the transaction in the Multipass portal before crediting.
+
 The **monthly report** files each redemption under the Israel month it happened
 in, and its cancels and credits on that same row, whenever they were made: the
 row is what BUYME reconciles against (the redemption, net + 68). So a credit made

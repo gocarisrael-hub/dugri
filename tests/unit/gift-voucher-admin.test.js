@@ -234,6 +234,29 @@ describe('cancel', () => {
   });
 });
 
+describe('after the owner ruled a lost cancel "did not land"', () => {
+  // If that ruling was wrong, the voucher is already cancelled at Multipass: the
+  // next delete is refused, and the needs_code credit would refund it twice.
+  it('the next needs_code says to recheck before crediting', async () => {
+    const c = paidOrder();
+    mp.hang = true;
+    await post(`/api/admin/collections/${c.id}/gift/0/cancel`);
+    expect(
+      (await post(`/api/admin/collections/${c.id}/gift/0/op/resolve`, { landed: false })).status
+    ).toBe(200);
+    mp.deleteRefuses = true;
+    const r = await post(`/api/admin/collections/${c.id}/gift/0/cancel`);
+    expect(r).toMatchObject({ status: 409, body: { error: 'needs_code', recheck: true } });
+  });
+
+  it('without such a ruling, needs_code carries no warning', async () => {
+    const c = paidOrder();
+    mp.deleteRefuses = true;
+    const r = await post(`/api/admin/collections/${c.id}/gift/0/cancel`);
+    expect(r.body).toMatchObject({ error: 'needs_code', recheck: false });
+  });
+});
+
 describe('review #789: one operation at a time', () => {
   // (2) Two credits read the same remaining amount before either answer came back:
   // both landed, 120 back on a 79 redemption, and the report hid it.
