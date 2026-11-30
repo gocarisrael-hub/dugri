@@ -35,7 +35,7 @@ let rules;
 let server;
 let base;
 
-const mp = { calls: [], deleteRefuses: false, hang: false, tx: 5000 };
+const mp = { calls: [], deleteRefuses: false, hang: false, delayMs: 0, tx: 5000 };
 const field = (xml, n) => mpLib.readTag(xml, n);
 const soap = (m, inner) =>
   `<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><${m}Response><${m}Result>${inner}</${m}Result></${m}Response></soap:Body></soap:Envelope>`;
@@ -61,6 +61,15 @@ function answer(body, action) {
       `<ResultId>0</ResultId><ApprovedSum>${field(body, 'TranSum')}</ApprovedSum><MltpTransactionId>${++mp.tx}</MltpTransactionId><CompanyId>1006</CompanyId>`
     );
   }
+  if (m === 'GetLastOperation') {
+    if (!mp.lastFor)
+      return soap(m, '<ResultId>0</ResultId><OperationCode>rcGetLastOperation</OperationCode>');
+    return soap(
+      m,
+      `<ResultId>0</ResultId><OperationCode>rcAddTransaction</OperationCode><ApprovedSum>${mp.lastFor.approved}</ApprovedSum>` +
+        `<MltpTransactionId>${mp.lastFor.id}</MltpTransactionId><PosTranId>${mp.lastFor.posTranId}</PosTranId>`
+    );
+  }
   throw new Error('fake: ' + m);
 }
 
@@ -83,12 +92,15 @@ beforeAll(async () => {
       if (String(url) !== MP_URL) throw new Error('unexpected fetch ' + url);
       if (mp.hang) {
         mp.hang = false;
+        // The request reaches Multipass and is carried out; only the answer is lost.
+        answer(String(opts.body), opts.headers.SOAPAction);
         return new Promise((_, reject) =>
           opts.signal.addEventListener('abort', () =>
             reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
           )
         );
       }
+      if (mp.delayMs) await new Promise((r) => setTimeout(r, mp.delayMs));
       return {
         ok: true,
         status: 200,
@@ -114,6 +126,8 @@ beforeEach(() => {
   mp.calls = [];
   mp.deleteRefuses = false;
   mp.hang = false;
+  mp.delayMs = 0;
+  mp.lastFor = null;
 });
 
 const CODE = '101614724667';
@@ -194,7 +208,92 @@ describe('cancel', () => {
     const r = await post(`/api/admin/collections/${c.id}/gift/0/cancel`);
     expect(r).toMatchObject({ status: 502, body: { error: 'unknown' } });
     expect(rec(c).status).toBe('redeemed');
-    expect(rec(c).unknown_ops).toEqual([expect.objectContaining({ kind: 'cancel' })]);
+    expect(rec(c).ops).toEqual([expect.objectContaining({ kind: 'delete', state: 'unknown' })]);
+  });
+
+  // Review #789 (1): the delete DID land, its answer was lost. A retry would be
+  // refused by Multipass (already cancelled) → needs_code → a full credit: the
+  // voucher refunded twice. Nothing more is sent until the owner has resolved it.
+  it('after an unanswered cancel, nothing more is sent until the owner resolves it', async () => {
+    const c = paidOrder();
+    mp.hang = true;
+    expect((await post(`/api/admin/collections/${c.id}/gift/0/cancel`)).body.error).toBe('unknown');
+    mp.deleteRefuses = true; // Multipass now: "already cancelled"
+    const retry = await post(`/api/admin/collections/${c.id}/gift/0/cancel`);
+    expect(retry).toMatchObject({ status: 409, body: { error: 'unresolved' } });
+    const credit = await post(`/api/admin/collections/${c.id}/gift/0/cancel`, { code: CODE });
+    expect(credit.body.error).toBe('unresolved');
+    expect(mp.calls).toHaveLength(1);
+
+    // She looks in Multipass: it landed. The voucher reads cancelled, once.
+    const ok = await post(`/api/admin/collections/${c.id}/gift/0/op/resolve`, { landed: true });
+    expect(ok.status).toBe(200);
+    expect(rec(c)).toMatchObject({ status: 'cancelled', cancel_method: 'delete' });
+    expect((await post(`/api/admin/collections/${c.id}/gift/0/cancel`)).status).toBe(409);
+    expect(mp.calls).toHaveLength(1);
+  });
+});
+
+describe('review #789: one operation at a time', () => {
+  // (2) Two credits read the same remaining amount before either answer came back:
+  // both landed, 120 back on a 79 redemption, and the report hid it.
+  it('two credits at once: one goes, the other is refused as busy', async () => {
+    const c = paidOrder();
+    mp.delayMs = 100;
+    const [a, b] = await Promise.all([
+      post(`/api/admin/collections/${c.id}/gift/0/credit`, { code: CODE, amount: 60 }),
+      post(`/api/admin/collections/${c.id}/gift/0/credit`, { code: CODE, amount: 60 }),
+    ]);
+    expect([a.status, b.status].sort()).toEqual([200, 409]);
+    expect([a.body.error, b.body.error]).toContain('busy');
+    expect(mp.calls.filter((x) => x.m === 'AddTransaction')).toHaveLength(1);
+    expect(rules.refundedOf(rec(c))).toBe(60);
+  });
+
+  it('a cancel and a credit at once: only one reaches Multipass', async () => {
+    const c = paidOrder();
+    mp.delayMs = 100;
+    const [a, b] = await Promise.all([
+      post(`/api/admin/collections/${c.id}/gift/0/cancel`),
+      post(`/api/admin/collections/${c.id}/gift/0/credit`, { code: CODE, amount: 60 }),
+    ]);
+    expect([a.status, b.status]).toContain(409);
+    expect(mp.calls).toHaveLength(1);
+  });
+
+  it('a call the restart cut off is unknown at boot, and blocks', async () => {
+    const c = paidOrder();
+    expect(
+      db.openGiftOp(c.id, 0, { kind: 'credit', pos_tran_id: 'P-1', amount: 10 }).op
+    ).toBeTruthy();
+    db.interruptGiftOps();
+    expect(rec(c).ops[0].state).toBe('unknown');
+    expect(
+      (await post(`/api/admin/collections/${c.id}/gift/0/credit`, { code: CODE, amount: 5 })).body
+        .error
+    ).toBe('unresolved');
+  });
+
+  // (3) Only an unknown OUTCOME leaves the op open. A call refused before anything
+  // was sent is a plain 400 and frees the voucher.
+  it('a call refused before sending is a 400, and the voucher is free again', async () => {
+    const c = paidOrder();
+    const spy = vi
+      .spyOn(mpLib, 'refund')
+      .mockRejectedValueOnce(new Error('multipass PosTranId must be 1-50 characters'));
+    try {
+      const r = await post(`/api/admin/collections/${c.id}/gift/0/credit`, {
+        code: CODE,
+        amount: 5,
+      });
+      expect(r).toMatchObject({ status: 400, body: { error: 'invalid' } });
+      expect(rec(c).ops[0].state).toBe('done');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(
+      (await post(`/api/admin/collections/${c.id}/gift/0/credit`, { code: CODE, amount: 5 })).status
+    ).toBe(200);
   });
 });
 
@@ -244,7 +343,40 @@ describe('partial credit', () => {
     });
     expect(r.body.error).toBe('unknown');
     expect(rec(c).refunds).toEqual([]);
-    expect(rec(c).unknown_ops[0]).toMatchObject({ kind: 'credit', amount: 10 });
+    expect(rec(c).ops[0]).toMatchObject({ kind: 'credit', amount: 10, state: 'unknown' });
+  });
+
+  it('an unanswered credit: Multipass is asked about OUR PosTranId, and the owner records it once', async () => {
+    const c = paidOrder();
+    mp.hang = true;
+    const r = await post(`/api/admin/collections/${c.id}/gift/0/credit`, {
+      code: CODE,
+      amount: 10,
+    });
+    const pos = r.body.pos_tran_id;
+    expect(pos).toBeTruthy();
+    mp.lastFor = { posTranId: pos, approved: -1000, id: 777 };
+    const look = await post(`/api/admin/collections/${c.id}/gift/0/op/lookup`, { code: CODE });
+    expect(look.body.suggestion).toMatchObject({
+      known: true,
+      landed: true,
+      approved: 10,
+      mltp_tx_id: '777',
+    });
+    const done = await post(`/api/admin/collections/${c.id}/gift/0/op/resolve`, {
+      landed: true,
+      approved: 10,
+      mltp_tx_id: '777',
+    });
+    expect(done.status).toBe(200);
+    expect(rec(c).refunds).toEqual([
+      expect.objectContaining({ amount: 10, mltp_tx_id: '777', owner_confirmed: true }),
+    ]);
+    expect(rec(c).status).toBe('partially_refunded');
+    // Free again.
+    expect(
+      (await post(`/api/admin/collections/${c.id}/gift/0/credit`, { code: CODE, amount: 5 })).status
+    ).toBe(200);
   });
 });
 
@@ -304,9 +436,40 @@ describe('the monthly report', () => {
     const text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
     const lines = text.trim().split('\r\n');
     expect(lines).toHaveLength(2);
+    // The Israel date, the clock the month filter uses: 23:30 UTC on 31 Jan.
+    expect(lines[1].startsWith('2027-02-01 01:30,')).toBe(true);
     expect(lines[1]).toContain("'4667");
     expect(lines[1]).toContain('120');
     expect(text).not.toContain(CODE);
+  });
+
+  // Review #789 (2): `refunded` was `approved` for any cancelled row, which hid a
+  // credit that went past what was taken.
+  it('reports what actually went back, and flags more than was taken', () => {
+    const rows = rules.reportRows(
+      [
+        {
+          id: 'x',
+          order: {
+            gift_vouchers: [
+              {
+                approved: 79,
+                redeemed_at: '2027-03-02T10:00:00Z',
+                status: 'cancelled',
+                cancel_method: 'credit',
+                over_refunded: true,
+                refunds: [{ amount: 60 }, { amount: 60 }],
+                last4: '2222',
+              },
+            ],
+          },
+        },
+      ],
+      '2027-03',
+      { orderRef: () => 'DG-8', israelMonth: (iso) => iso.slice(0, 7) }
+    );
+    expect(rows.rows[0]).toMatchObject({ amount: 79, refunded: 120, over_refunded: true });
+    expect(rows.companies[0].refunded).toBe(120);
   });
 
   it('a cancelled redemption shows what went back', () => {
@@ -317,6 +480,7 @@ describe('the monthly report', () => {
           order: {
             gift_vouchers: [
               {
+                cancel_method: 'delete',
                 approved: 50,
                 redeemed_at: '2027-03-02T10:00:00Z',
                 status: 'cancelled',
@@ -333,20 +497,28 @@ describe('the monthly report', () => {
     expect(r.rows[0]).toMatchObject({ amount: 50, refunded: 50 });
   });
 
-  it('a CSV cell that starts like a formula is defused', () => {
+  it('a CSV cell that starts like a formula is defused, a tab or CR before one too', () => {
+    const row = (over) => ({
+      redeemed_at: '2027-01-01T10:00:00Z',
+      order_no: 'DG-1',
+      pos_tran_id: '',
+      last4: '1',
+      amount: 1,
+      refunded: 0,
+      company_id: '',
+      status: 'redeemed',
+      ...over,
+    });
     const csv = rules.reportCsv({
       rows: [
-        {
-          redeemed_at: 'x',
-          order_no: '=HYPERLINK(1)',
-          last4: '1',
-          amount: 1,
-          refunded: 0,
-          company_id: '',
-          status: 'redeemed',
-        },
+        row({ order_no: '=HYPERLINK(1)' }),
+        row({ order_no: '\t=1+1' }),
+        row({ order_no: '\r@x', pos_tran_id: 'a\rb' }),
       ],
     });
     expect(csv).toContain("'=HYPERLINK(1)");
+    expect(csv).toContain("'\t=1+1");
+    expect(csv).toContain(`"'\r@x"`);
+    expect(csv).toContain('"a\rb"');
   });
 });

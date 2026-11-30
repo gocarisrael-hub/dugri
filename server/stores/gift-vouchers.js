@@ -33,6 +33,10 @@ const hasCard = (gs, card) =>
   );
 
 function giftVouchersBlock({ _db, saveDb, uid, nowIso, now = () => Date.now() }) {
+  const recordAt = (cid, n) => {
+    const c = _db.collections.find((x) => x.id === cid);
+    return c && c.order && Array.isArray(c.order.gift_vouchers) ? c.order.gift_vouchers[n] : null;
+  };
   function holdsMap() {
     if (!_db.gift_holds || typeof _db.gift_holds !== 'object') _db.gift_holds = {};
     return _db.gift_holds;
@@ -125,6 +129,88 @@ function giftVouchersBlock({ _db, saveDb, uid, nowIso, now = () => Date.now() })
       c.order.gift_vouchers = [...(c.order.gift_vouchers || []), ...records];
       saveDb();
       return true;
+    },
+
+    // --- the owner's cancels and credits, one at a time -------------------------
+    // rec.ops: [{ id, kind, pos_tran_id?, amount, state, at }]. state 'open' while a
+    // call to Multipass is out; 'unknown' when its answer never came (or the server
+    // restarted under it); 'done' / 'resolved' once settled. An open or unknown op
+    // blocks every further cancel and credit on that voucher.
+    openGiftOp(cid, n, op) {
+      const rec = recordAt(cid, n);
+      if (!rec) return { error: 'no such voucher' };
+      const live = (rec.ops || []).find((o) => o.state === 'open' || o.state === 'unknown');
+      if (live) return { error: live.state === 'unknown' ? 'unresolved' : 'busy' };
+      const full = { id: uid(), ...op, state: 'open', at: nowIso() };
+      rec.ops = [...(rec.ops || []), full];
+      saveDb();
+      return { op: full };
+    },
+
+    closeGiftOp(cid, n, id, apply) {
+      const rec = recordAt(cid, n);
+      const op = rec && (rec.ops || []).find((o) => o.id === id);
+      if (!op) return false;
+      op.state = 'done';
+      op.closed_at = nowIso();
+      if (apply) apply(rec);
+      saveDb();
+      return true;
+    },
+
+    leaveGiftOpUnknown(cid, n, id) {
+      const rec = recordAt(cid, n);
+      const op = rec && (rec.ops || []).find((o) => o.id === id);
+      if (!op) return false;
+      op.state = 'unknown';
+      saveDb();
+      return true;
+    },
+
+    // The owner's word on an unknown op, after looking in Multipass.
+    resolveGiftOp(cid, n, { landed, approved, mltpTxId, rules }) {
+      const rec = recordAt(cid, n);
+      const op = rec && (rec.ops || []).find((o) => o.state === 'unknown');
+      if (!op) return { error: 'nothing open' };
+      const at = nowIso();
+      if (landed) {
+        if (op.kind === 'delete') rules.applyDelete(rec, at);
+        else {
+          const amt = Number(approved);
+          if (!(amt > 0)) return { error: 'amount' };
+          if (!/^\d+$/.test(String(mltpTxId || ''))) return { error: 'mltp_tx_id' };
+          rules.applyRefund(rec, {
+            amount: Math.round(amt * 100) / 100,
+            mltp_tx_id: String(mltpTxId),
+            pos_tran_id: op.pos_tran_id || null,
+            at,
+            owner_confirmed: true,
+          });
+        }
+      }
+      op.state = 'resolved';
+      op.landed = !!landed;
+      op.resolved_at = at;
+      saveDb();
+      return { ok: true };
+    },
+
+    // At boot: an op still 'open' had its call cut off by the restart. Its outcome
+    // is unknown, and it blocks the voucher until the owner resolves it.
+    interruptGiftOps() {
+      let n = 0;
+      for (const c of _db.collections) {
+        for (const rec of (c.order && c.order.gift_vouchers) || []) {
+          for (const op of rec.ops || []) {
+            if (op.state === 'open') {
+              op.state = 'unknown';
+              n++;
+            }
+          }
+        }
+      }
+      if (n) saveDb();
+      return n;
     },
 
     // One redemption record on the order, changed in place (admin cancel and

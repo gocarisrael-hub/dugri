@@ -34,6 +34,9 @@ const ERRORS = {
   refused: 'מולטיפאס סירבו',
   unknown: 'לא התקבלה תשובה ממולטיפאס, אז לא ידוע אם הפעולה בוצעה. בדקו במולטיפאס לפני שמנסים שוב.',
   'nothing to give back': 'אין מה להחזיר לשובר הזה',
+  busy: 'פעולה אחרת על השובר הזה עדיין רצה. נסו שוב בעוד רגע.',
+  unresolved: 'יש על השובר פעולה שלא ידוע אם בוצעה. קודם מכריעים עליה (למטה).',
+  invalid: 'הפעולה לא נשלחה',
 };
 
 const remaining = (r) => {
@@ -95,6 +98,14 @@ function row(c, rec, n, key, rerender) {
     sec.appendChild(line);
   }
 
+  // A cancel or credit whose answer never came: nothing more on this voucher until
+  // she has looked in Multipass and said whether it landed.
+  const unknownOp = (rec.ops || []).find((o) => o.state === 'unknown');
+  if (unknownOp) {
+    sec.appendChild(unknownPanel(c, rec, n, unknownOp, key, rerender));
+    return sec;
+  }
+
   const left = remaining(rec);
   if (left > 0 && ['redeemed', 'partially_refunded'].includes(rec.status)) {
     const msg = document.createElement('div');
@@ -131,6 +142,12 @@ function row(c, rec, n, key, rerender) {
       rerender();
     };
     const fail = (r) => {
+      // The server's own copy of the record (an op left open by a timeout): redraw,
+      // so the row shows the unknown op and its questions instead of the buttons.
+      if (r.json.record) {
+        c.order.gift_vouchers[n] = r.json.record;
+        if ((r.json.record.ops || []).some((o) => o.state === 'unknown')) return rerender();
+      }
       msg.textContent =
         (ERRORS[r.json.error] || 'הפעולה נכשלה') +
         (r.json.message ? ' (' + r.json.message + ')' : '');
@@ -273,6 +290,97 @@ function interruptedPanel(c, gs, key, rerender) {
   no.onclick = async () => done(await post({ verdict: 'not_redeemed' }));
   sec.append(approved, mltp, yes, no, msg);
   return sec;
+}
+
+// The op whose answer never came. For a credit, Multipass can be asked (the full
+// number again: the lookup is by card) and only an answer with OUR PosTranId counts.
+// A delete leaves nothing to match, so for it she reads the Multipass portal.
+function unknownPanel(c, rec, n, op, key, rerender) {
+  const box = document.createElement('div');
+  box.className = 'gift-form';
+  box.dataset.testid = 'gift-op-unknown';
+  const what = document.createElement('div');
+  what.textContent =
+    (op.kind === 'delete' ? 'ביטול' : 'זיכוי') +
+    ' של ' +
+    op.amount +
+    ' ₪ נשלח למולטיפאס ולא חזרה תשובה' +
+    (op.pos_tran_id ? ' (PosTranId ' + op.pos_tran_id + ')' : '') +
+    '. עד שמכריעים אם בוצע, אין עוד ביטול או זיכוי על השובר הזה, כדי לא להחזיר פעמיים.';
+  const msg = document.createElement('div');
+  msg.className = 'muted';
+  msg.dataset.testid = 'gift-op-msg';
+  box.appendChild(what);
+
+  const post = (op2, data) =>
+    fetch(
+      '/api/admin/collections/' +
+        c.id +
+        '/gift/' +
+        n +
+        '/op/' +
+        op2 +
+        '?key=' +
+        encodeURIComponent(key),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+      }
+    ).then(async (r) => ({ ok: r.ok, json: await r.json().catch(() => ({})) }));
+
+  let approved = null;
+  let mltp = null;
+  if (op.kind !== 'delete') {
+    const code = input('מספר השובר המלא (לבדיקה במולטיפאס)', 'gift-op-code', 'numeric');
+    const look = button('לבדוק במולטיפאס', 'gift-op-lookup');
+    approved = input('סכום שזוכה (₪)', 'gift-op-amount', 'decimal');
+    mltp = input('מספר עסקה במולטיפאס', 'gift-op-mltp', 'numeric');
+    look.onclick = async () => {
+      const r = await post('lookup', { code: code.value.replace(/[\s-]/g, '') });
+      const sug = (r.json && r.json.suggestion) || {};
+      if (!r.ok) return (msg.textContent = ERRORS[r.json.error] || 'הבדיקה נכשלה');
+      if (sug.known && sug.landed) {
+        approved.querySelector('input').value = String(sug.approved);
+        mltp.querySelector('input').value = String(sug.mltp_tx_id || '');
+        msg.textContent = 'לפי מולטיפאס הזיכוי נקלט.';
+      } else if (sug.known) msg.textContent = 'לפי מולטיפאס הזיכוי לא נקלט.';
+      else msg.textContent = 'מולטיפאס לא נתנו תשובה ברורה. בדקו בפורטל לפי ה-PosTranId.';
+    };
+    box.append(code, look, approved, mltp);
+  } else {
+    const hint = document.createElement('div');
+    hint.className = 'muted';
+    hint.textContent = 'בדקו בפורטל של מולטיפאס אם העסקה ' + (rec.mltp_tx_id || '') + ' בוטלה.';
+    box.appendChild(hint);
+  }
+  const yes = button('בוצע', 'gift-op-landed');
+  const no = button('לא בוצע', 'gift-op-not');
+  const done = async (data) => {
+    const r = await post('resolve', data);
+    if (!r.ok) {
+      msg.textContent =
+        { amount: 'הסכום לא תקין', mltp_tx_id: 'חסר מספר עסקה של מולטיפאס (ספרות בלבד)' }[
+          r.json.error
+        ] || 'הפעולה נכשלה';
+      return;
+    }
+    c.order.gift_vouchers[n] = r.json.record;
+    rerender();
+  };
+  yes.onclick = () =>
+    done(
+      op.kind === 'delete'
+        ? { landed: true }
+        : {
+            landed: true,
+            approved: Number(String(approved.value).replace(',', '.')),
+            mltp_tx_id: String(mltp.value).trim(),
+          }
+    );
+  no.onclick = () => done({ landed: false });
+  box.append(yes, no, msg);
+  return box;
 }
 
 function button(text, testid) {

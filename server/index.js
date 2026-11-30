@@ -4522,6 +4522,8 @@ for (const id of db.interruptGiftSettles()) {
     )
   );
 }
+// An owner's cancel or credit the restart cut off: unknown until she resolves it.
+db.interruptGiftOps();
 // Abandoned holds (full codes) go after a day, whether or not anyone opens the
 // collection again: once at boot, then hourly.
 db.sweepGiftHolds();

@@ -198,10 +198,24 @@ only; the staff key gets neither the section nor the routes):
 - an **interrupted** redemption shows the attempt in flight and what Multipass
   said about it at boot, and takes her ruling (`…/gift/resolve`).
 
-A cancel or credit whose answer never comes is not followed by a second call:
-it is noted on the record (`unknown_ops`) and she checks in Multipass first.
+**One operation at a time, none after an unknown.** Each cancel or credit opens
+an op on the record (`rec.ops`) before calling Multipass, in the same step that
+checks no other is open; a second one meanwhile is refused (`busy`). An answer
+that never comes (or a restart mid-call) leaves the op `unknown`, and the voucher
+takes no cancel or credit until she has looked in Multipass and said whether it
+landed (`…/gift/:n/op/resolve`). For a credit she can ask Multipass first
+(`…/op/lookup` with the full number; only our own `PosTranId` counts). Without
+this, a retry after a delete that did land is refused by Multipass, which reads
+as `needs_code`, which credits the whole amount a second time. A credit's
+remaining amount is judged when its answer is written, and a credit past what
+was taken is kept and flagged (`over_refunded`), never hidden.
 
-The **monthly report** is on the revenue page (`site/admin-revenue.html`,
+The **monthly report** files each redemption under the Israel month it happened
+in, and its cancels and credits on that same row, whenever they were made: the
+row is what BUYME reconciles against (the redemption, net + 68). So a credit made
+in a later month changes an earlier month's row, and the page says so.
+
+The report is on the revenue page (`site/admin-revenue.html`,
 `GET /api/admin/gift-vouchers/report?month=YYYY-MM`, `&format=csv` for the file):
 one row per redemption in the Israel month it happened, totals by `CompanyId`
 (Multipass's settlement is separated by company), and what went back. BUYME's

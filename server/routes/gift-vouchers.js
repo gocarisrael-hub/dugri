@@ -224,11 +224,13 @@ function registerGiftResolve(app, { requireAdmin, db }) {
 
 // --- the owner's side: cancel, credit, the monthly report ---------------------
 //
-//   POST /api/admin/collections/:id/gift/:n/cancel  { code? }          → { record }
-//   POST /api/admin/collections/:id/gift/:n/credit  { code, amount }   → { record }
+//   POST /api/admin/collections/:id/gift/:n/cancel        { code? }        → { record }
+//   POST /api/admin/collections/:id/gift/:n/credit        { code, amount } → { record }
+//   POST /api/admin/collections/:id/gift/:n/op/lookup     { code }         → { suggestion }
+//   POST /api/admin/collections/:id/gift/:n/op/resolve    { landed, mltp_tx_id? } → { record }
 //   GET  /api/admin/gift-vouchers/report?month=YYYY-MM[&format=csv]
 //
-// Owner key only: the staff key cannot reach these (STAFF_ALLOWED in index.js).
+// Owner key only: the staff key cannot reach these (STAFF_DENIED in index.js).
 //
 // CANCEL gives the whole amount back with DeleteTransaction, which needs only
 // Multipass's transaction id. If Multipass REFUSES it (a cancel is no longer
@@ -236,14 +238,22 @@ function registerGiftResolve(app, { requireAdmin, db }) {
 // AddTransaction for what is left, and that needs the FULL voucher number, which
 // the order no longer keeps (only its last four). So the refusal answers
 // `needs_code`, and the owner types the number in; it is checked against the last
-// four, used for that one call, and never stored. A partial CREDIT works the same
-// way. A call whose outcome is unknown (a timeout) is never followed by a second
-// one: the owner is told to check in Multipass first.
+// four, used for that one call, and never stored. A partial CREDIT works the same.
+//
+// ONE OPERATION AT A TIME, AND NONE AFTER AN UNKNOWN. Every cancel or credit opens
+// an op on the record (rec.ops) in the same synchronous step that checks there is
+// none open, before the call to Multipass. A definite answer closes it. An answer
+// that never came (a timeout) leaves it OPEN, and so does a crash mid-call: no
+// cancel or credit on that voucher until the owner has looked in Multipass and
+// said whether it landed (op/resolve), because a retry after a delete that did
+// land is refused by Multipass, which reads as `needs_code`, which credits the
+// whole amount a second time. For a credit she can ask Multipass first
+// (op/lookup, GetLastOperation matched to our own PosTranId).
 function registerGiftVoucherAdmin(
   app,
   { requireAdmin, db, multipass, rules, crypto, israelMonth }
 ) {
-  function find(req, res) {
+  function find(req, res, { needRemaining = true } = {}) {
     const c = db.getCollection(req.params.id);
     const n = Number(req.params.n);
     const rec =
@@ -252,7 +262,10 @@ function registerGiftVoucherAdmin(
       res.status(404).json({ error: 'no such voucher' });
       return null;
     }
-    if (!['redeemed', 'partially_refunded'].includes(rec.status) || !(rules.remainingOf(rec) > 0)) {
+    if (
+      needRemaining &&
+      (!['redeemed', 'partially_refunded'].includes(rec.status) || !(rules.remainingOf(rec) > 0))
+    ) {
       res.status(409).json({ error: 'nothing to give back', record: rec });
       return null;
     }
@@ -261,57 +274,67 @@ function registerGiftVoucherAdmin(
 
   const refId = (c, n, kind) =>
     db.orderRef(c) + '-' + kind + (n + 1) + '-' + crypto.randomBytes(3).toString('hex');
+  const recordOf = (c, n) => db.getCollection(c.id).order.gift_vouchers[n];
+
+  // Open an op, or answer why not. Synchronous with the check, so two requests
+  // can never both pass it.
+  function open(res, f, op) {
+    const opened = db.openGiftOp(f.c.id, f.n, op);
+    if (opened.error) {
+      res.status(409).json({ error: opened.error, record: recordOf(f.c, f.n) });
+      return null;
+    }
+    return opened.op;
+  }
 
   // A negative AddTransaction of `amount` ₪ onto this voucher, recorded.
-  async function credit(res, { c, n, rec }, code, amount, { cancelling = false } = {}) {
+  async function credit(res, f, code, amount, { cancelling = false } = {}) {
+    const { c, n, rec } = f;
     const cardCode = multipass.normalizeCode(code);
     if (!cardCode || !rules.codeMatches(cardCode, rec)) {
       return res.status(400).json({ error: 'code_mismatch' });
     }
     const max = rules.remainingOf(rec);
-    const amt = rules.cleanAmount(amount, max);
+    const amt = rules.cleanAmount(cancelling ? max : amount, max);
     if (amt == null) return res.status(400).json({ error: 'amount', max });
     const posTranId = refId(c, n, cancelling ? 'x' : 'r');
+    const op = open(res, f, {
+      kind: cancelling ? 'cancel_credit' : 'credit',
+      pos_tran_id: posTranId,
+      amount: amt,
+    });
+    if (!op) return;
     let r;
     try {
       r = await multipass.refund({ cardCode, posTranId, amount: amt });
     } catch (e) {
-      console.error(
-        '[gift-voucher] ' + db.orderRef(c) + ': credit outcome unknown: ' + ((e && e.message) || e)
-      );
-      db.updateGiftRecord(c.id, n, (x) => {
-        x.unknown_ops = [
-          ...(x.unknown_ops || []),
-          { kind: 'credit', pos_tran_id: posTranId, amount: amt, at: new Date().toISOString() },
-        ];
-      });
-      return res.status(502).json({ error: 'unknown', pos_tran_id: posTranId });
+      if (!(e && e.uncertain)) {
+        // Refused before anything was sent (a bad amount, an id too long).
+        db.closeGiftOp(c.id, n, op.id);
+        return res.status(400).json({ error: 'invalid', message: String((e && e.message) || e) });
+      }
+      console.error('[gift-voucher] ' + db.orderRef(c) + ': credit outcome unknown: ' + e.message);
+      db.leaveGiftOpUnknown(c.id, n, op.id);
+      return res
+        .status(502)
+        .json({ error: 'unknown', pos_tran_id: posTranId, record: recordOf(c, n) });
     }
     if (!r.ok) {
+      db.closeGiftOp(c.id, n, op.id);
       return res
         .status(400)
         .json({ error: 'refused', message: String(r.error || '').slice(0, 200) });
     }
     const back = Math.abs(Number(r.approved) || 0);
-    db.updateGiftRecord(c.id, n, (x) => {
-      x.refunds = [
-        ...(x.refunds || []),
-        {
-          amount: back,
-          mltp_tx_id: r.mltpTransactionId,
-          pos_tran_id: posTranId,
-          at: new Date().toISOString(),
-        },
-      ];
-      if (rules.remainingOf(x) <= 0) {
-        x.status = 'cancelled';
-        x.cancelled_at = new Date().toISOString();
-        x.cancel_method = 'credit';
-      } else {
-        x.status = 'partially_refunded';
-      }
-    });
-    res.json({ record: db.getCollection(c.id).order.gift_vouchers[n], approved: back });
+    db.closeGiftOp(c.id, n, op.id, (x) =>
+      rules.applyRefund(x, {
+        amount: back,
+        mltp_tx_id: r.mltpTransactionId,
+        pos_tran_id: posTranId,
+        at: new Date().toISOString(),
+      })
+    );
+    res.json({ record: recordOf(c, n), approved: back });
   }
 
   app.post('/api/admin/collections/:id/gift/:n/cancel', async (req, res) => {
@@ -320,43 +343,38 @@ function registerGiftVoucherAdmin(
     if (!f) return;
     const b = req.body || {};
     // With the number typed in: the full credit for what is left.
-    if (b.code) return credit(res, f, b.code, rules.remainingOf(f.rec), { cancelling: true });
+    if (b.code) return credit(res, f, b.code, null, { cancelling: true });
     // A credit already went back on this one, so deleting the original would
     // return that part twice: only a credit for the rest is right.
     if ((f.rec.refunds || []).length) {
       return res.status(409).json({ error: 'needs_code', remaining: rules.remainingOf(f.rec) });
     }
+    const op = open(res, f, { kind: 'delete', amount: rules.remainingOf(f.rec) });
+    if (!op) return;
     let r;
     try {
       r = await multipass.deleteTransaction(f.rec.mltp_tx_id);
     } catch (e) {
+      if (!(e && e.uncertain)) {
+        db.closeGiftOp(f.c.id, f.n, op.id);
+        return res.status(400).json({ error: 'invalid', message: String((e && e.message) || e) });
+      }
       console.error(
-        '[gift-voucher] ' +
-          db.orderRef(f.c) +
-          ': cancel outcome unknown: ' +
-          ((e && e.message) || e)
+        '[gift-voucher] ' + db.orderRef(f.c) + ': cancel outcome unknown: ' + e.message
       );
-      db.updateGiftRecord(f.c.id, f.n, (x) => {
-        x.unknown_ops = [
-          ...(x.unknown_ops || []),
-          { kind: 'cancel', at: new Date().toISOString() },
-        ];
-      });
-      return res.status(502).json({ error: 'unknown' });
+      db.leaveGiftOpUnknown(f.c.id, f.n, op.id);
+      return res.status(502).json({ error: 'unknown', record: recordOf(f.c, f.n) });
     }
     if (!r.ok) {
+      db.closeGiftOp(f.c.id, f.n, op.id);
       return res.status(409).json({
         error: 'needs_code',
         remaining: rules.remainingOf(f.rec),
         message: String(r.error || '').slice(0, 200),
       });
     }
-    db.updateGiftRecord(f.c.id, f.n, (x) => {
-      x.status = 'cancelled';
-      x.cancelled_at = new Date().toISOString();
-      x.cancel_method = 'delete';
-    });
-    res.json({ record: db.getCollection(f.c.id).order.gift_vouchers[f.n] });
+    db.closeGiftOp(f.c.id, f.n, op.id, (x) => rules.applyDelete(x, new Date().toISOString()));
+    res.json({ record: recordOf(f.c, f.n) });
   });
 
   app.post('/api/admin/collections/:id/gift/:n/credit', async (req, res) => {
@@ -365,6 +383,58 @@ function registerGiftVoucherAdmin(
     if (!f) return;
     const b = req.body || {};
     return credit(res, f, b.code, b.amount);
+  });
+
+  // The open op's outcome, from Multipass, for a credit: the owner types the full
+  // number (GetLastOperation is by card), and only an answer carrying OUR PosTranId
+  // counts. A delete leaves no PosTranId to match, so for it she reads the portal.
+  app.post('/api/admin/collections/:id/gift/:n/op/lookup', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const f = find(req, res, { needRemaining: false });
+    if (!f) return;
+    const op = (f.rec.ops || []).find((o) => o.state === 'unknown');
+    if (!op) return res.status(409).json({ error: 'nothing open' });
+    if (!op.pos_tran_id) return res.json({ suggestion: { known: false, note: 'delete' } });
+    const cardCode = multipass.normalizeCode((req.body || {}).code);
+    if (!cardCode || !rules.codeMatches(cardCode, f.rec)) {
+      return res.status(400).json({ error: 'code_mismatch' });
+    }
+    let last;
+    try {
+      last = await multipass.getLastOperation(cardCode);
+    } catch {
+      return res.json({ suggestion: { known: false, note: 'lookup failed' } });
+    }
+    if (last.found && last.posTranId === op.pos_tran_id) {
+      return res.json({
+        suggestion: last.ok
+          ? {
+              known: true,
+              landed: true,
+              approved: Math.abs(Number(last.approved) || 0),
+              mltp_tx_id: last.mltpTransactionId || null,
+            }
+          : { known: true, landed: false },
+      });
+    }
+    res.json({ suggestion: { known: false, note: last.found ? 'not ours' : 'nothing found' } });
+  });
+
+  // The owner's word on the open op, after looking in Multipass: it landed (a
+  // credit with the amount Multipass shows and its transaction id), or it did not.
+  app.post('/api/admin/collections/:id/gift/:n/op/resolve', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const f = find(req, res, { needRemaining: false });
+    if (!f) return;
+    const b = req.body || {};
+    const out = db.resolveGiftOp(f.c.id, f.n, {
+      landed: b.landed === true,
+      approved: b.approved,
+      mltpTxId: b.mltp_tx_id,
+      rules,
+    });
+    if (out.error) return res.status(out.error === 'nothing open' ? 409 : 400).json(out);
+    res.json({ record: recordOf(f.c, f.n) });
   });
 
   app.get('/api/admin/gift-vouchers/report', (req, res) => {

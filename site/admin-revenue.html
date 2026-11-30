@@ -319,7 +319,8 @@
         <section id="giftSec" data-testid="gift-report">
           <h2>שוברי מתנה (BUYME)</h2>
           <div class="sub">
-            כל מימוש לפי תאריך המימוש. העמלה ל-BUYME מחושבת רק מסכום השובר, לא מהחלק ששולם באשראי.
+            כל מימוש לפי תאריך המימוש (שעון ישראל). העמלה ל-BUYME מחושבת רק מסכום השובר, לא מהחלק
+            ששולם באשראי. ביטול או זיכוי מופיעים בשורת המימוש שלהם, גם כשנעשו בחודש מאוחר יותר.
           </div>
           <div class="panel">
             <label
@@ -346,6 +347,7 @@
                   <th>MltpTransactionId</th>
                   <th>4 ספרות</th>
                   <th>סכום ₪</th>
+                  <th>זוכה ₪</th>
                   <th>CompanyId</th>
                   <th>סטטוס</th>
                 </tr>
@@ -757,6 +759,8 @@
             cell(tr, r.mltp_tx_id);
             cell(tr, r.last4);
             cell(tr, r.amount);
+            // More back than was taken (two credits that both landed) is shown, never hidden.
+            cell(tr, r.over_refunded ? r.refunded + ' ⚠ יותר מהמימוש' : r.refunded);
             cell(tr, r.company_id);
             cell(tr, GIFT_STATUS[r.status] || r.status);
             rows.appendChild(tr);

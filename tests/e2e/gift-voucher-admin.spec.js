@@ -157,6 +157,87 @@ test('a partial credit takes the full number and an amount', async ({ page, requ
   expect(sent).toEqual({ code: '101614724667', amount: 30 });
 });
 
+// Review #789: a cancel or credit whose answer never came blocks the voucher until
+// the owner says whether it landed, so a retry can never refund it twice.
+test('an unanswered credit: no buttons, a Multipass check, then her word', async ({
+  page,
+  request,
+}) => {
+  const name = uniq('לא ידוע');
+  await seed(request, name);
+  await withGift(page, name, {
+    paid: true,
+    gift_vouchers: [
+      {
+        ...REC,
+        ops: [
+          { id: 'o1', kind: 'credit', amount: 10, pos_tran_id: 'DG-1-r1-aaa', state: 'unknown' },
+        ],
+      },
+    ],
+  });
+  const asked = [];
+  await page.route('**/api/admin/collections/*/gift/0/op/lookup*', (route) => {
+    asked.push(route.request().postDataJSON());
+    return route.fulfill({
+      json: { suggestion: { known: true, landed: true, approved: 10, mltp_tx_id: '777' } },
+    });
+  });
+  let resolved = null;
+  await page.route('**/api/admin/collections/*/gift/0/op/resolve*', (route) => {
+    resolved = route.request().postDataJSON();
+    return route.fulfill({
+      json: {
+        record: {
+          ...REC,
+          status: 'partially_refunded',
+          refunds: [{ amount: 10, at: '2026-12-02T10:00:00Z' }],
+          ops: [],
+        },
+      },
+    });
+  });
+  await openDialog(page, name);
+  const rec = page.getByTestId('gift-rec');
+  await expect(rec.getByTestId('gift-op-unknown')).toBeVisible();
+  await expect(rec.getByTestId('gift-cancel')).toHaveCount(0);
+  await expect(rec.getByTestId('gift-credit')).toHaveCount(0);
+  await expect(rec).toContainText('DG-1-r1-aaa');
+
+  await rec.getByTestId('gift-op-code').fill('101614724667');
+  await rec.getByTestId('gift-op-lookup').click();
+  await expect(rec.getByTestId('gift-op-amount')).toHaveValue('10');
+  await expect(rec.getByTestId('gift-op-mltp')).toHaveValue('777');
+  await rec.getByTestId('gift-op-landed').click();
+  await expect(rec).toContainText('זוכה חלקית');
+  await expect(rec.getByTestId('gift-op-unknown')).toHaveCount(0);
+  expect(asked).toEqual([{ code: '101614724667' }]);
+  expect(resolved).toEqual({ landed: true, approved: 10, mltp_tx_id: '777' });
+});
+
+test('a cancel that times out turns the row into the unknown panel at once', async ({
+  page,
+  request,
+}) => {
+  const name = uniq('תם הזמן');
+  await seed(request, name);
+  await withGift(page, name, { paid: true, gift_vouchers: [{ ...REC }] });
+  await page.route('**/api/admin/collections/*/gift/0/cancel*', (route) =>
+    route.fulfill({
+      status: 502,
+      json: {
+        error: 'unknown',
+        record: { ...REC, ops: [{ id: 'o2', kind: 'delete', amount: 79, state: 'unknown' }] },
+      },
+    })
+  );
+  await openDialog(page, name);
+  const rec = page.getByTestId('gift-rec');
+  await rec.getByTestId('gift-cancel').click();
+  await expect(rec.getByTestId('gift-op-unknown')).toBeVisible();
+  await expect(rec.getByTestId('gift-cancel')).toHaveCount(0);
+});
+
 test('an interrupted redemption: the ruling starts from what Multipass said', async ({
   page,
   request,
@@ -226,8 +307,20 @@ test('the revenue page reports the month, by CompanyId, with a CSV of it', async
             company_id: 1006,
             status: 'redeemed',
           },
+          {
+            redeemed_at: '2026-12-03T10:00:00.000Z',
+            order_no: 'DG-1029',
+            pos_tran_id: 'DG-1029-abc123-1-1',
+            mltp_tx_id: '3639771',
+            last4: '1111',
+            amount: 79,
+            refunded: 120,
+            over_refunded: true,
+            company_id: 1006,
+            status: 'cancelled',
+          },
         ],
-        companies: [{ company_id: 1006, count: 1, amount: 79, refunded: 0 }],
+        companies: [{ company_id: 1006, count: 2, amount: 158, refunded: 120 }],
       },
     });
   });
@@ -237,6 +330,8 @@ test('the revenue page reports the month, by CompanyId, with a CSV of it', async
   await expect(sec.getByTestId('gift-rows')).toContainText('4667');
   await expect(sec.getByTestId('gift-rows')).toContainText('מומש');
   await expect(sec.getByTestId('gift-companies')).toContainText('1006');
+  await expect(sec.getByTestId('gift-rows')).toContainText('120 ⚠ יותר מהמימוש');
+  await expect(sec).toContainText('גם כשנעשו בחודש מאוחר יותר');
   await expect(sec.getByTestId('gift-month')).toHaveValue('2026-12');
   const href = await sec.getByTestId('gift-csv').getAttribute('href');
   expect(href).toContain('month=2026-12');
