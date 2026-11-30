@@ -259,7 +259,7 @@ What Tranzila's documents API offers (read 2026-11-30, docs only;
   (`cc_last_4_digits`, `cc_brand`, …). Codes: 1 credit card, 3 cheque, 4 bank
   transfer, 5 cash, 6 PayPal, **10 other**. There is **no voucher / gift-card
   code**: the voucher line is `10` with `other_description` (e.g. "שובר BUYME
-  ****4667, מולטיפאס 3639770").
+  \*\*\*\*4667, מולטיפאס 3639770").
 - `items` (name, `unit_price`) must total the `payments`, or it is refused (10008).
 - `txnindex` ties a document to a card transaction (the Reports API index).
 - **No test mode and no draft are documented.** A create call has to be assumed to
