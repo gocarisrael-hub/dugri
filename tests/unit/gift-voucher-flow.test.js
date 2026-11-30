@@ -32,6 +32,7 @@ const ENV = {
   MULTIPASS_TIMEOUT_MS: '200',
   GIFT_VOUCHER_RECHECK_MS: '0',
   ADMIN_KEY: 'owner-key',
+  STAFF_KEY: 'staff-key',
 };
 const PDF = 79;
 
@@ -519,6 +520,14 @@ describe('review #788: a run a restart cut off', () => {
     expect(r.body.error).toBe('gift_interrupted');
     expect(mp.sent).toHaveLength(0);
     expect(db.getCollection(c.id).order.paid).toBe(false);
+
+    // The staff key works the orders, not the money: it cannot resolve it.
+    const staff = await realFetch(
+      base + `/api/admin/collections/${c.id}/gift/resolve?key=${process.env.STAFF_KEY}`,
+      { method: 'POST' }
+    );
+    expect(staff.status).toBe(403);
+    expect(db.getCollection(c.id).order.gift_settle.state).toBe('interrupted');
 
     // The owner checks Multipass and resolves it; the order can be paid again.
     const res = await realFetch(

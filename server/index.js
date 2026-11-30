@@ -1408,6 +1408,10 @@ const STAFF_DENIED = [
   // The add-delivery payment link: a price, a charge and a link to it, all of
   // it the owner's — reading it as much as making or cancelling it.
   /^\/api\/admin\/collections\/[^/]+\/delivery-link$/,
+  // BUYME gift vouchers on an order: resolving an interrupted redemption, and
+  // (with the admin side) cancelling and crediting vouchers. Money back to a
+  // voucher is the owner's.
+  /^\/api\/admin\/collections\/[^/]+\/gift(\/|$)/,
 ];
 
 // Match against a NORMALISED path, because Express does not route on the exact
