@@ -459,8 +459,29 @@ function amountLines(order, options, label) {
   const amount = charged != null ? charged : order.total != null ? order.total : null;
   if (amount == null) return [];
   const f = fieldLabels();
+  // BUYME gift vouchers that paid part or all of it (order.gift_vouchers, Agent A):
+  // their own line, so the receipt can be matched to BUYME's payments, and a 0 on
+  // the card is not mistaken for a 100% coupon.
+  const gift = giftPaid(order);
+  if (charged != null && gift > 0) {
+    return [
+      label + ': ' + Math.max(0, amount) + ' ' + f.currency,
+      (f.giftVoucher || 'שובר מתנה') + ': ' + gift + ' ' + f.currency,
+    ];
+  }
   if (amount <= 0) return [label + ': 0 ' + f.currency + ' (' + f.freeCoupon + ')'];
   return [label + ': ' + amount + ' ' + f.currency];
+}
+
+// What redeemed gift vouchers took toward an order, net of anything given back.
+function giftPaid(order) {
+  let a = 0;
+  for (const r of (order && order.gift_vouchers) || []) {
+    if (r.status === 'cancelled') continue;
+    a += Math.round(Number(r.approved || 0) * 100);
+    for (const x of r.refunds || []) a -= Math.round(Number(x.amount || 0) * 100);
+  }
+  return Math.max(0, a) / 100;
 }
 
 // The copies breakdown for an order-detail block: how many decks, the per-copy

@@ -2,8 +2,8 @@
 
 Buyers pay with BUYME gift vouchers, which run on Multipass. A voucher can pay the
 whole order, or part of it with the rest charged by card through Tranzila. The
-client is `server/multipass.js`. The checkout flow, admin and reports come in
-later PRs; this file grows with them.
+client is `server/multipass.js`; the checkout is described under "At checkout".
+Admin cancel and credit, and the monthly report, come in a later PR.
 
 Source: "Multipass Standard POS WS Interface", 08/05/2023,
 https://wssec1.mltp.co.il/Docs/MultipassWebApi.pdf (read in full 2026-11-30).
@@ -104,6 +104,96 @@ are stripped. There is no expiry field: BUYME vouchers have none, so `PinNumber`
 is always `0`. The full code lives only in the pay session until the redemption
 finishes or is dropped; after that only the last four digits are kept. The code is
 never logged and never sent to the Meta pixel or analytics.
+
+## At checkout
+
+Switched on by the admin setting `gift_voucher.enabled` (default off), and only
+shown when every `MULTIPASS_*` variable is set. The messages the buyer sees are in
+the same settings section; the box's fixed labels are edited in place on
+`collect.html` (`data-edit`).
+
+| Piece                                                              | File                                   |
+| ------------------------------------------------------------------ | -------------------------------------- |
+| Buyer routes: `gift/list`, `gift/check`, `gift/add`, `gift/remove` | `server/routes/gift-vouchers.js`       |
+| Rules: the guessing block, pricing, redemption with recovery       | `server/gift-vouchers.js`              |
+| Holds and the per-order record                                     | `server/stores/gift-vouchers.js`       |
+| pay/init, settlement, alerts                                       | the payment block of `server/index.js` |
+| The box on the page                                                | `site/js/gift-voucher.js`              |
+
+**Nothing is taken from a voucher until the order is paid.** "מימוש" on the page
+only adds the voucher to the order as a hold.
+
+1. **Pricing order:** price × copies, coupon, shipping, then vouchers. Each voucher
+   takes at most what is still due.
+2. **pay/init re-reads every balance** first. One that dropped comes back as
+   `gift_changed` (409) with the new amount, before any card window opens.
+3. **Vouchers cover everything:** they are redeemed in pay/init, and the order is
+   paid the way a 100%-coupon order is.
+4. **A card part remains:** the card window opens on the remainder only (the
+   session's `charged_total`, which the Tranzila sweep matches exactly). When that
+   charge settles, `settleVerifiedPayment` records the card part on
+   `order.gift_settle.cards` (it counts as spent at once), redeems the vouchers,
+   and only then marks the order paid.
+5. **A voucher comes up short** (refused, or `ApprovedSum` below what was asked):
+   the order stays unpaid and what was taken stays on it. The next pay/init charges
+   only the difference. The owner is alerted with each voucher's outcome; the buyer
+   is mailed her pay link (the payment reminder). The card charge is not undone.
+6. **A timeout** on `AddTransaction`: `GetLastOperation` is read back and trusted
+   only when it carries our own `PosTranId`. "Nothing found" sends one more attempt
+   under a new id; anything else is left `unknown` and reported. A `PosTranId` is
+   `<order>-<run>-<line>-<attempt>`, so no id is ever sent twice.
+7. **A restart mid-run** is not resumed. Each line's outcome is written the moment
+   Multipass answers (and its hold dropped), so only the attempt in flight can be
+   unknown. The run is marked `interrupted` at boot and the owner is told which
+   attempt that was. While interrupted, pay/init refuses (`gift_interrupted`) and a
+   card charge that lands is kept once but redeems nothing, until the owner checks
+   Multipass and rules on the attempt that was in flight. At boot that attempt is
+   looked up once (`GetLastOperation`, trusted only for our own `PosTranId`) to
+   pre-fill her ruling, and its full code is dropped either way.
+   `GET /api/admin/collections/:id/gift/resolve` shows it;
+   `POST` with `{ verdict: 'redeemed', approved, mltp_tx_id }` or
+   `{ verdict: 'not_redeemed' }` records the ruling on the order like any
+   redemption, so the next pay/init can never redo it.
+8. **One card charge pays once.** A card part recorded beside the order's vouchers
+   is never added again: a replayed callback or a second sweep for it settles
+   nothing.
+9. **Two pay/inits at once:** a run re-reads the order, the holds and what is
+   already paid after it starts, and stops if another request got there first.
+10. **A short card order** releases its card window, so the buyer can pay the rest
+    or add a voucher at once.
+11. **Before a resend after a timeout**, "nothing found" is read back once more
+    after a short pause (`GIFT_VOUCHER_RECHECK_MS`, default 3000), since the
+    transaction may still be on its way inside Multipass.
+
+**The guessing block:** 10 failed checks or adds inside a minute, by collection or
+by client address, block voucher entry for 15 minutes. No reCAPTCHA (the owner's
+decision). Removing a voucher is never blocked.
+
+**Where the code lives:** only in `gift_holds` in the data file, apart from every
+collection, until its redemption finishes or the hold is removed or a day old. Day-old
+holds are swept across the store at boot and hourly, not only when their
+collection is opened. The guessing block reserves each attempt before the call to
+Multipass, so parallel guesses cannot all slip past it.
+The order keeps the last four digits. The code is never logged, never returned
+to the page, and never sent to the Meta pixel or analytics.
+
+**Tax documents:** until a document with a voucher payment line can be issued
+automatically (open item below), every order paid partly or wholly by voucher
+sends the owner an alert with the order, the voucher and card amounts, and each
+`MltpTransactionId`, so she can issue the invoice by hand.
+
+## Giving money back without the full code (decided, and a possible change)
+
+A cancel is `DeleteTransaction` and needs only `MltpTransactionId`. A partial
+credit, and the fallback when a cancel is refused, are a negative `AddTransaction`,
+which needs the FULL voucher number, and the order keeps only the last four. In the admin (the next PR)
+(the integrator's decision, 2026-11-30) the owner types the full number in for those;
+it is checked against the last four, sent once and never stored.
+
+The alternative, NOT built and needing the owner's decision: keep the full code on
+the order encrypted at rest (AES-GCM, a key in a new `MULTIPASS_CODE_KEY`) so
+credits are one click. It trades the "drop the code after redemption" rule, and
+the code would then sit in the volume backups for the life of the order.
 
 ## Open items
 

@@ -306,6 +306,33 @@ describe('getLastOperation (timeout recovery)', () => {
     expect((await mp.getLastOperation(CARD)).operation).toBe(mp.OP_ADD_TRANSACTION);
   });
 
+  it('a refused original reads as found and refused', async () => {
+    reply(
+      envelope(
+        '<GetLastOperationResponse><GetLastOperationResult><ResultId>5</ResultId><OperationCode>rcAddTransaction</OperationCode>' +
+          '<ErrorMessage>ספק לא מורשה</ErrorMessage><PosTranId>p</PosTranId></GetLastOperationResult></GetLastOperationResponse>'
+      )
+    );
+    expect(await mp.getLastOperation(CARD)).toMatchObject({
+      found: true,
+      ok: false,
+      error: 'ספק לא מורשה',
+    });
+  });
+
+  // The lookup ITSELF refused: no OperationCode at all. That is no answer about the
+  // redemption, so it is an unknown outcome, never "found, refused" (which a caller
+  // would take as safe to retry).
+  it('a refused lookup throws as uncertain', async () => {
+    reply(
+      envelope(
+        '<GetLastOperationResponse><GetLastOperationResult><ResultId>9</ResultId><ErrorMessage>שגיאה</ErrorMessage>' +
+          '</GetLastOperationResult></GetLastOperationResponse>'
+      )
+    );
+    await expect(mp.getLastOperation(CARD)).rejects.toMatchObject({ uncertain: true });
+  });
+
   it('nothing in the last 10 minutes is { found: false }', async () => {
     reply(lastOp('rcGetLastOperation'));
     expect(await mp.getLastOperation(CARD)).toEqual({ found: false });

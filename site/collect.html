@@ -2006,6 +2006,65 @@
         filter: none;
         color: var(--ink);
       }
+      /* BUYME gift vouchers: the coupon box's look, folded behind one row in both
+         the live page and the redesign (the coupon field is only folded in rd). */
+      .gift-toggle {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 4px 0;
+        border: 0;
+        border-radius: 0;
+        background: none;
+        color: var(--ink);
+        font-size: 14px;
+        font-weight: 700;
+        text-decoration: underline;
+        text-underline-offset: 3px;
+        cursor: pointer;
+      }
+      .gift-toggle:hover {
+        filter: none;
+      }
+      .gift-badge {
+        display: inline-block;
+        padding: 1px 6px;
+        border: 1px solid currentColor;
+        font-size: 11px;
+        letter-spacing: 0.06em;
+        text-decoration: none;
+      }
+      .gift-box:not(.open) .gift-body {
+        display: none;
+      }
+      .gift-list {
+        list-style: none;
+        margin: 6px 0 0;
+        padding: 0;
+      }
+      .gift-item {
+        display: flex;
+        align-items: baseline;
+        gap: 10px;
+        font-size: 14px;
+        padding: 4px 0;
+      }
+      .gift-item .coupon-remove {
+        padding: 0;
+        margin-inline-start: auto;
+      }
+      .gift-redeem {
+        margin-top: 8px;
+      }
+      .gift-summary {
+        margin-top: 6px;
+        font-size: 14px;
+      }
+      .gift-summary > div {
+        display: flex;
+        justify-content: space-between;
+        gap: 10px;
+      }
       .pay-err {
         color: var(--ink);
         font-weight: 700;
@@ -3393,6 +3452,96 @@
           </div>
         </div>
 
+        <!-- BUYME gift vouchers (Multipass), js/gift-voucher.js. Hidden until the
+             server says the feature is on and configured. "מימוש" only adds the
+             voucher to the order: nothing leaves it until the order is paid. -->
+        <div class="coupon-box gift-box hidden" id="giftBox" data-testid="gift-box">
+          <button
+            type="button"
+            class="gift-toggle"
+            id="giftToggle"
+            aria-expanded="false"
+            aria-controls="giftBody"
+            data-testid="gift-toggle"
+          >
+            <span data-edit="collect-gift-toggle">יש לכם שובר מתנה?</span>
+            <span class="gift-badge" data-edit="collect-gift-badge">BUYME</span>
+          </button>
+          <div class="gift-body" id="giftBody">
+            <ul class="gift-list" id="giftList" data-testid="gift-list"></ul>
+            <div class="gift-entry" id="giftEntry">
+              <label class="fld" for="giftCode" data-edit="collect-gift-code-label"
+                >מספר השובר</label
+              >
+              <div class="row">
+                <input
+                  type="text"
+                  id="giftCode"
+                  inputmode="numeric"
+                  dir="ltr"
+                  maxlength="40"
+                  autocomplete="off"
+                  data-testid="gift-code"
+                />
+                <button
+                  type="button"
+                  class="ghost"
+                  id="giftCheckBtn"
+                  data-testid="gift-check"
+                  data-edit="collect-gift-check"
+                >
+                  בדיקת יתרה
+                </button>
+              </div>
+              <div class="gift-redeem hidden" id="giftRedeem">
+                <label class="fld" for="giftAmount" data-edit="collect-gift-amount-label"
+                  >סכום למימוש מהשובר</label
+                >
+                <div class="row">
+                  <input
+                    type="text"
+                    id="giftAmount"
+                    inputmode="decimal"
+                    dir="ltr"
+                    autocomplete="off"
+                    data-testid="gift-amount"
+                  />
+                  <button
+                    type="button"
+                    class="ghost"
+                    id="giftAddBtn"
+                    data-testid="gift-add"
+                    data-edit="collect-gift-add"
+                  >
+                    מימוש
+                  </button>
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="coupon-remove hidden"
+              id="giftMoreBtn"
+              data-testid="gift-more"
+              data-edit="collect-gift-more"
+            >
+              + הוספת שובר נוסף
+            </button>
+            <div
+              class="coupon-msg"
+              id="giftMsg"
+              role="status"
+              aria-live="polite"
+              data-testid="gift-msg"
+            ></div>
+            <!-- Words the script reads, kept here so the owner can edit them in place. -->
+            <span class="hidden" id="giftRemoveLabel" data-edit="collect-gift-remove">הסרה</span>
+            <span class="hidden" id="giftConfirmLabel" data-edit="collect-gift-confirm"
+              >אישור הזמנה</span
+            >
+          </div>
+        </div>
+
         <!-- Copies of the same deck. One control for the whole order — the words
              are identical, only the number of printed decks changes. -->
         <div class="qty-row" id="qtyRow">
@@ -3436,6 +3585,16 @@
           <!-- The arithmetic behind the total ("₪199 × 5 + ₪39 משלוח"), so a
                multi-copy sum is never a number the buyer has to take on trust. -->
           <span class="pay-math hidden" id="payMath" data-testid="pay-math"></span>
+        </div>
+        <div class="gift-summary hidden" id="giftSummary" data-testid="gift-summary">
+          <div>
+            <span data-edit="collect-gift-summary-line">שובר מתנה</span>
+            <span class="amt">−<span id="giftSumAmt"></span> ₪</span>
+          </div>
+          <div>
+            <span data-edit="collect-gift-remainder">נשאר לתשלום באשראי</span>
+            <span class="amt"><span id="giftRemainAmt" data-testid="gift-remainder"></span> ₪</span>
+          </div>
         </div>
         <div class="pay-err" id="payErr"></div>
 
@@ -3641,6 +3800,7 @@
       // The friend coupon (Agent A): the bar + sheet a friend sees after adding a
       // word, and the code a buyer carried in from the coupon email's link.
       import { initFriendBar } from './js/friend-bar.js';
+      import { createGiftVoucher } from './js/gift-voucher.js';
       import { carriedCoupon, clearCarriedCoupon } from './js/friend-coupon.js';
       // Which ad this browser arrived on, handed to pay/init so the server can
       // tell Meta which click the sale belongs to — the sale is reported from
@@ -7597,6 +7757,9 @@
         // A partner voucher arrives as { code, discount_pct: 0, voucher: true,
         // credit_cap }: one copy free, worth at most the pickup price.
         let appliedCoupon = null; // { code, discount_pct, voucher?, credit_cap? }
+        // The BUYME gift voucher box (js/gift-voucher.js), created further down;
+        // declared here so renderTotal can reach it before then.
+        let giftUi = null;
         // Copies of the same deck. No business cap (the owner asked for none); the
         // 999 ceiling is input validation, so a slipped keypress can't become a
         // five-figure charge. The server sanitises independently — this is UI.
@@ -7803,6 +7966,8 @@
             $('#payTotal').textContent = base;
           }
           renderPayMath(locked ? 0 : unit, fee, discount);
+          // Gift vouchers come last: their lines sit under the total they reduce.
+          if (giftUi) giftUi.render(Number($('#payTotal').textContent) || 0, $('#cardPayBtn'));
           syncPayBarAmount();
         }
 
@@ -8226,6 +8391,11 @@
           couponToggle.setAttribute('aria-expanded', String(open));
         }
         const openCoupon = () => setCouponOpen(true);
+        // BUYME gift vouchers: the owner's page only, and only while unpaid.
+        if (isOwner && !isPaid()) {
+          giftUi = createGiftVoucher({ api, ownerToken, onChange: () => renderTotal() });
+          if (giftUi) giftUi.load();
+        }
         couponToggle.onclick = () => {
           const open = !couponBox.classList.contains('open');
           setCouponOpen(open);
@@ -8628,7 +8798,12 @@
             }
             openPayFrame(res.url, { watchForPaid: true });
           } catch (err) {
-            if (err.status === 400 && appliedCoupon) {
+            const giftMsg = giftUi && giftUi.payError(err);
+            if (giftMsg != null) {
+              // A voucher's balance moved, or it came up short: the box now shows
+              // the server's list, and nothing was charged to the card.
+              payErr.textContent = giftMsg;
+            } else if (err.status === 400 && appliedCoupon) {
               // A coupon was sent and re-validated server-side as no longer valid.
               // Drop it (reverting the total) and let the owner re-enter one. A
               // 400 with no coupon applied is a different failure → generic copy.

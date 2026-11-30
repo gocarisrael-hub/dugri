@@ -311,7 +311,10 @@ async function deleteTransaction(mltpTransactionId, opts) {
 // The last operation this POS made on this voucher in the past 10 minutes — how a
 // timed-out AddTransaction is found out. { found: false } when there is none
 // (OperationCode rcGetLastOperation). A refused original comes back as that same
-// refusal: { found: true, ok: false }.
+// refusal: { found: true, ok: false }. A refused LOOKUP (no OperationCode) throws,
+// like any other unknown outcome. The caller must still match `posTranId` to its
+// own attempt before trusting found: true — it is the last operation on the CARD,
+// which may be someone else's.
 async function getLastOperation(cardCode, opts) {
   const r = await call(
     'GetLastOperation',
@@ -325,6 +328,13 @@ async function getLastOperation(cardCode, opts) {
   const rawCode = readTag(r.raw, 'OperationCode');
   const operation = OP_CODES[rawCode] || rawCode || null;
   if (operation === OP_NOTHING_FOUND) return { found: false };
+  // A refusal with no OperationCode is the LOOKUP itself being refused (bad
+  // credentials, a blocked POS), not the original operation. It says nothing
+  // about whether the redemption went through, so it must not read as "found,
+  // refused": a caller would then retry and could redeem twice.
+  if (!operation) {
+    throw new MultipassError('multipass GetLastOperation refused without an operation');
+  }
   const base = transactionReply(r);
   return {
     found: true,

@@ -1,0 +1,286 @@
+// BUYME GIFT VOUCHERS (Multipass) at checkout: the pure rules. No store, no
+// Express; the client (server/multipass.js) and a persist callback are passed in,
+// so every rule here is tested without a network or a data file.
+//
+// Named "gift vouchers" throughout, never plain "voucher": that word already
+// means a PARTNER voucher in this codebase (server/vouchers.js, a reseller's
+// single-use coupon code), and the two must never be confused on an order.
+//
+// The owner's decisions (the BUYME integration spec, 1.12.2026):
+//   • money leaves a voucher only AFTER the order is paid, so a buyer who walks
+//     away never loses balance;
+//   • pricing order: price × copies, coupon, shipping, then gift vouchers;
+//   • any number of vouchers per order;
+//   • guessing is stopped by a BLOCK only (10 failures a minute → 15 minutes),
+//     no reCAPTCHA.
+
+// --- the guessing block -----------------------------------------------------
+
+// Ten FAILED attempts inside a minute, by the same session or the same client
+// address, block voucher entry for fifteen minutes. Only failures count, so a
+// buyer checking and adding her own vouchers is never touched. In memory, like
+// every limiter here: a deploy resets it.
+function makeAttemptBlock({
+  limit = 10,
+  windowMs = 60 * 1000,
+  blockMs = 15 * 60 * 1000,
+  maxKeys = 10000,
+  now = Date.now,
+} = {}) {
+  const fails = new Map();
+  const blockedUntil = new Map();
+  const pending = new Map();
+  const trim = (map) => {
+    if (map.size > maxKeys) map.delete(map.keys().next().value);
+  };
+  return {
+    blocked(keys) {
+      const t = now();
+      return [].concat(keys).some((k) => (blockedUntil.get(k) || 0) > t);
+    },
+    // RESERVE an attempt before the awaited Multipass call, so a burst of
+    // parallel requests cannot all pass blocked() before any of them has failed:
+    // a key whose failures plus attempts in flight reach the limit is refused.
+    // end(keys, failed) releases the slot and counts a failure when there was one.
+    begin(keys) {
+      const t = now();
+      const ks = [].concat(keys);
+      for (const k of ks) {
+        if ((blockedUntil.get(k) || 0) > t) return false;
+        const recent = (fails.get(k) || []).filter((x) => t - x < windowMs).length;
+        if (recent + (pending.get(k) || 0) >= limit) return false;
+      }
+      for (const k of ks) pending.set(k, (pending.get(k) || 0) + 1);
+      return true;
+    },
+    end(keys, failed) {
+      for (const k of [].concat(keys)) {
+        const n = (pending.get(k) || 0) - 1;
+        if (n > 0) pending.set(k, n);
+        else pending.delete(k);
+      }
+      if (failed) this.fail(keys);
+    },
+    fail(keys) {
+      const t = now();
+      for (const k of [].concat(keys)) {
+        const hits = (fails.get(k) || []).filter((x) => t - x < windowMs);
+        hits.push(t);
+        fails.delete(k);
+        fails.set(k, hits);
+        trim(fails);
+        if (hits.length >= limit) {
+          blockedUntil.set(k, t + blockMs);
+          fails.delete(k);
+          trim(blockedUntil);
+        }
+      }
+    },
+  };
+}
+
+// --- money ------------------------------------------------------------------
+
+const toAgorot = (nis) => Math.round(Number(nis) * 100);
+const fromAgorot = (a) => a / 100;
+
+// How the vouchers on an order meet what is left to pay. `due` is the charge
+// after coupon and shipping; `holds` are the vouchers in the order the buyer added
+// them, each with the amount she chose. Each takes at most what is still due, so
+// the sum never passes it. Worked in agorot, so 0.1 + 0.2 never matters.
+function allocate(due, holds) {
+  let left = Math.max(0, toAgorot(due));
+  const lines = [];
+  for (const h of holds || []) {
+    const want = Math.max(0, toAgorot(h.amount));
+    const take = Math.min(want, left);
+    left -= take;
+    lines.push({ id: h.id, amount: fromAgorot(take) });
+  }
+  const covered = lines.reduce((s, l) => s + toAgorot(l.amount), 0);
+  return { lines, covered: fromAgorot(covered), remainder: fromAgorot(left) };
+}
+
+// What a voucher may redeem by default: the lower of its balance and what is
+// still due. The buyer may only lower it.
+function defaultAmount(balance, due) {
+  return fromAgorot(Math.max(0, Math.min(toAgorot(balance), toAgorot(due))));
+}
+
+// The amount the buyer asked for, as a whole number of agorot above zero and not
+// above `max`, or null.
+function cleanAmount(v, max) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const a = Math.round(n * 100);
+  if (Math.abs(a - n * 100) > 1e-6) return null;
+  if (max != null && a > toAgorot(max)) return null;
+  return fromAgorot(a);
+}
+
+// --- redeeming ---------------------------------------------------------------
+
+// PosTranId: ours, at most 50 characters, unique per ATTEMPT. One voucher line
+// can be tried twice (a timeout that recovery could not explain), and Multipass
+// has no idempotency of its own, so the same id must never go out twice.
+function posTranId(orderRef, line, attempt) {
+  return `${String(orderRef).slice(0, 30)}-${line}-${attempt}`;
+}
+
+// Redeem one voucher for `amount` ₪ of a `total` ₪ purchase. Returns
+//   { status: 'redeemed', approved, mltpTransactionId, companyId, posTranId }
+//     (approved may be below amount: a partial approval), or
+//   { status: 'refused', error }      — nothing was taken, or
+//   { status: 'unknown', posTranId }  — we could not find out; the caller treats
+//     it as NOT redeemed but must NOT retry blindly, and tells the owner.
+//
+// A timeout or transport error leaves the outcome unknown, so the last operation
+// on this voucher is read back (GetLastOperation) BEFORE anything is retried, and
+// trusted only when it carries OUR PosTranId for this attempt. "Nothing found"
+// means it never arrived, and one more attempt goes out under a NEW PosTranId.
+// `persist(state)` is called before each send so a crash leaves a trace of the
+// attempt in flight.
+// A "nothing found" right after a timeout may only mean the transaction is still
+// on its way inside Multipass, so it is read back once more after `recheckMs`
+// before anything is sent again.
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function redeemOne({
+  client,
+  code,
+  amount,
+  total,
+  orderRef,
+  line,
+  persist = () => {},
+  recheckMs = 3000,
+  wait = sleep,
+}) {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const id = posTranId(orderRef, line, attempt);
+    persist({ pos_tran_id: id, attempt, state: 'sending' });
+    let r;
+    try {
+      r = await client.addTransaction({ cardCode: code, posTranId: id, amount, total });
+    } catch (e) {
+      if (!(e && e.uncertain)) throw e;
+      let last;
+      try {
+        last = await client.getLastOperation(code);
+      } catch {
+        return { status: 'unknown', posTranId: id };
+      }
+      if (!last.found) {
+        await wait(recheckMs);
+        try {
+          last = await client.getLastOperation(code);
+        } catch {
+          return { status: 'unknown', posTranId: id };
+        }
+      }
+      if (last.found && last.posTranId === id) r = last;
+      else if (last.found) return { status: 'unknown', posTranId: id };
+      else continue; // never arrived, twice: try once more, under a new id
+    }
+    if (!r.ok) return { status: 'refused', error: r.error || '', posTranId: id };
+    return {
+      status: 'redeemed',
+      approved: Number(r.approved) || 0,
+      mltpTransactionId: r.mltpTransactionId || null,
+      companyId: r.companyId == null ? null : r.companyId,
+      posTranId: id,
+    };
+  }
+  return { status: 'unknown', posTranId: posTranId(orderRef, line, 2) };
+}
+
+// Redeem every allocated line, in order. Stops taking from later vouchers once
+// one comes up short, because the money it did not cover must be found before
+// more is spent. Returns the records to keep on the order (no full code: only the
+// last four digits) and how much is still missing.
+async function redeemAll({
+  client,
+  lines,
+  total,
+  orderRef,
+  persist = () => {},
+  // Called with (i, record) the moment each line is decided, so the record is
+  // in the store before the next line is sent: a restart can never lose a
+  // redemption that went through and invite a second one.
+  onRecord = () => {},
+  now = () => new Date(),
+  recheckMs,
+  wait,
+}) {
+  const records = [];
+  let missing = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    const rec = {
+      last4: String(l.code).slice(-4),
+      requested: Number(l.amount),
+      approved: 0,
+      mltp_tx_id: null,
+      pos_tran_id: null,
+      company_id: l.company_id == null ? null : l.company_id,
+      status: 'pending',
+      redeemed_at: null,
+      cancelled_at: null,
+      refunds: [],
+    };
+    if (missing > 0) {
+      rec.status = 'not_attempted';
+      missing += toAgorot(l.amount);
+      records.push(rec);
+      onRecord(i, rec);
+      continue;
+    }
+    const r = await redeemOne({
+      client,
+      code: l.code,
+      amount: l.amount,
+      total,
+      orderRef,
+      line: i + 1,
+      persist: (s) => persist(i, s),
+      ...(recheckMs != null ? { recheckMs } : {}),
+      ...(wait ? { wait } : {}),
+    });
+    rec.pos_tran_id = r.posTranId || null;
+    if (r.status === 'redeemed' && r.approved > 0) {
+      rec.approved = r.approved;
+      rec.mltp_tx_id = r.mltpTransactionId;
+      if (r.companyId != null) rec.company_id = r.companyId;
+      rec.status = 'redeemed';
+      rec.redeemed_at = now().toISOString();
+    } else {
+      rec.status = r.status === 'unknown' ? 'unknown' : 'refused';
+      if (r.error) rec.error = String(r.error).slice(0, 200);
+    }
+    missing += Math.max(0, toAgorot(l.amount) - toAgorot(rec.approved));
+    records.push(rec);
+    onRecord(i, rec);
+  }
+  return { records, missing: fromAgorot(missing) };
+}
+
+// Sum of what the vouchers on an order actually took, less what went back.
+function redeemedTotal(records) {
+  let a = 0;
+  for (const r of records || []) {
+    if (r.status === 'cancelled') continue;
+    a += toAgorot(r.approved || 0);
+    for (const f of r.refunds || []) a -= toAgorot(f.amount || 0);
+  }
+  return fromAgorot(Math.max(0, a));
+}
+
+module.exports = {
+  makeAttemptBlock,
+  allocate,
+  defaultAmount,
+  cleanAmount,
+  posTranId,
+  redeemOne,
+  redeemAll,
+  redeemedTotal,
+};
