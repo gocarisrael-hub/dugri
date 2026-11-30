@@ -272,6 +272,15 @@ function registerGiftVoucherAdmin(
     return { c, n, rec };
   }
 
+  // The owner once ruled an unanswered DELETE on this voucher "did not land". If
+  // that ruling was wrong, the voucher is already cancelled at Multipass, the next
+  // delete is refused, and the needs_code credit that follows is a second refund:
+  // the last road to one. The answer says so, and the page asks her to look again.
+  const ruledNotLanded = (rec) =>
+    (rec.ops || []).some(
+      (o) => o.kind === 'delete' && o.state === 'resolved' && o.landed === false
+    );
+
   const refId = (c, n, kind) =>
     db.orderRef(c) + '-' + kind + (n + 1) + '-' + crypto.randomBytes(3).toString('hex');
   const recordOf = (c, n) => db.getCollection(c.id).order.gift_vouchers[n];
@@ -347,7 +356,11 @@ function registerGiftVoucherAdmin(
     // A credit already went back on this one, so deleting the original would
     // return that part twice: only a credit for the rest is right.
     if ((f.rec.refunds || []).length) {
-      return res.status(409).json({ error: 'needs_code', remaining: rules.remainingOf(f.rec) });
+      return res.status(409).json({
+        error: 'needs_code',
+        remaining: rules.remainingOf(f.rec),
+        recheck: ruledNotLanded(f.rec),
+      });
     }
     const op = open(res, f, { kind: 'delete', amount: rules.remainingOf(f.rec) });
     if (!op) return;
@@ -370,6 +383,7 @@ function registerGiftVoucherAdmin(
       return res.status(409).json({
         error: 'needs_code',
         remaining: rules.remainingOf(f.rec),
+        recheck: ruledNotLanded(recordOf(f.c, f.n)),
         message: String(r.error || '').slice(0, 200),
       });
     }

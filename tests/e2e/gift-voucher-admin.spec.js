@@ -127,6 +127,32 @@ test('a cancel Multipass refuse asks for the full number, and says why and where
   expect(sent.at(-1)).toEqual({ code: '101614724667' });
 });
 
+for (const recheck of [true, false]) {
+  test(`needs_code ${recheck ? 'after a "did not land" ruling warns' : 'otherwise does not warn'} to recheck the portal`, async ({
+    page,
+    request,
+  }) => {
+    const name = uniq('בדיקה חוזרת');
+    await seed(request, name);
+    await withGift(page, name, { paid: true, gift_vouchers: [{ ...REC }] });
+    await page.route('**/api/admin/collections/*/gift/0/cancel*', (route) =>
+      route.fulfill({ status: 409, json: { error: 'needs_code', remaining: 79, recheck } })
+    );
+    await openDialog(page, name);
+    const rec = page.getByTestId('gift-rec');
+    await rec.getByTestId('gift-cancel').click();
+    await expect(rec.getByTestId('gift-code-form')).toBeVisible();
+    const warn = rec.getByTestId('gift-recheck-warning');
+    if (recheck) {
+      await expect(warn).toBeVisible();
+      await expect(warn).toContainText('פעם שנייה');
+      await expect(warn).toContainText('3639770');
+    } else {
+      await expect(warn).toHaveCount(0);
+    }
+  });
+}
+
 test('a partial credit takes the full number and an amount', async ({ page, request }) => {
   const name = uniq('זיכוי');
   await seed(request, name);
