@@ -203,6 +203,16 @@ test('vouchers that cover everything: "אישור הזמנה", no card window, t
   await expect(page.getByTestId('gift-remainder')).toHaveText('0');
   await expect(page.locator('#cardPayBtn')).toHaveText('אישור הזמנה');
 
+  // Removing a voucher that was needed gives the button its card label back.
+  await page.getByTestId('gift-remove').last().click();
+  await expect(page.locator('#cardPayBtn')).not.toHaveText('אישור הזמנה');
+  await expect(page.locator('#cardPayBtn')).toContainText('כרטיס אשראי');
+  await page.getByTestId('gift-more').click();
+  await page.getByTestId('gift-code').fill('555');
+  await page.getByTestId('gift-check').click();
+  await page.getByTestId('gift-add').click();
+  await expect(page.locator('#cardPayBtn')).toHaveText('אישור הזמנה');
+
   await page.locator('#cardPayBtn').click();
   await page.waitForURL(/pay-success\.html/);
   expect(opened).toBe(false);
@@ -265,4 +275,26 @@ test('a balance that moved before paying: the message, the new amount, no card w
   await expect(page.getByTestId('gift-item')).toContainText('25 ₪');
   await expect(page.getByTestId('gift-remainder')).toHaveText(String(PRICE - 25));
   await expect(page.locator('#payModal')).toBeHidden();
+});
+
+// The total re-renders on every copy change; the voucher box must not rewrite the
+// pay button each time (that would wipe anything else inside it).
+test('with no voucher covering the order, the pay button is left alone', async ({
+  page,
+  request,
+}) => {
+  await fakeGift(page, { balances: { 999: 10 } });
+  await openOwnerCheckout(page, request);
+  await page.locator('#cardPayBtn').evaluate((b) => {
+    const mark = document.createElement('span');
+    mark.id = 'btnMark';
+    b.appendChild(mark);
+  });
+  await page.getByTestId('qty-plus').click();
+  await page.getByTestId('gift-toggle').click();
+  await page.getByTestId('gift-code').fill('999');
+  await page.getByTestId('gift-check').click();
+  await page.getByTestId('gift-add').click();
+  await expect(page.getByTestId('gift-summary')).toBeVisible();
+  await expect(page.locator('#cardPayBtn #btnMark')).toHaveCount(1);
 });

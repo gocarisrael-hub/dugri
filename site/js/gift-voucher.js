@@ -36,6 +36,7 @@ export function createGiftVoucher({ api, ownerToken, onChange = () => {} }) {
   let holds = [];
   let due = 0;
   let checked = null; // { code, balance }
+  let wasCovered = false; // whether the pay button currently reads "אישור הזמנה"
 
   const post = (path, body) =>
     api(path, {
@@ -196,11 +197,22 @@ export function createGiftVoucher({ api, ownerToken, onChange = () => {} }) {
         $('giftSumAmt').textContent = fmt(nis(g));
         $('giftRemainAmt').textContent = fmt(nis(cents(due) - g));
       }
-      if (cardBtn) {
-        if (!cardBtn.dataset.cardLabel) cardBtn.dataset.cardLabel = cardBtn.textContent.trim();
+      // The button is relabelled only when the vouchers start or stop covering
+      // the whole order, and never while the feature is off: rewriting it on every
+      // total would wipe anything else inside the button, for no change.
+      if (cardBtn && enabled) {
         const covered = g > 0 && g >= cents(due);
-        const confirm = ($('giftConfirmLabel') || {}).textContent || 'אישור הזמנה';
-        cardBtn.textContent = covered ? confirm.trim() : cardBtn.dataset.cardLabel;
+        if (covered !== wasCovered) {
+          if (covered) {
+            cardBtn.dataset.cardLabel = cardBtn.textContent.trim();
+            cardBtn.textContent = (
+              ($('giftConfirmLabel') || {}).textContent || 'אישור הזמנה'
+            ).trim();
+          } else if (wasCovered) {
+            cardBtn.textContent = cardBtn.dataset.cardLabel;
+          }
+          wasCovered = covered;
+        }
       }
     },
     // A pay/init refusal about vouchers: refresh from the server's list and return
