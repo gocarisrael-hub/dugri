@@ -74,6 +74,9 @@ const commerceRoutes = require('./routes/commerce');
 const deliveryLinkRoutes = require('./routes/delivery-link');
 // Agent A: partner voucher pools — the admin routes and the pure rules.
 const vouchersRoutes = require('./routes/vouchers');
+const giftVoucherRoutes = require('./routes/gift-vouchers');
+const giftRules = require('./gift-vouchers');
+const multipass = require('./multipass');
 const voucherRules = require('./vouchers');
 
 const app = express();
@@ -2766,6 +2769,17 @@ commerceRoutes.registerRevenue(app, { requireAdmin, db, tranzila, revenue });
 
 // Agent A: the checkout's coupon preview, in server/routes/commerce.js.
 commerceRoutes.registerCouponValidate(app, { db, couponRateOk, clientKey, voucherMissRate });
+// Agent A: BUYME gift vouchers (Multipass) on the checkout, in
+// server/routes/gift-vouchers.js. Redeemed only after payment (pay/init below).
+const giftVouchers = giftVoucherRoutes.registerGiftVouchers(app, {
+  db,
+  settings,
+  multipass,
+  rules: giftRules,
+  clientKey,
+  makeRateLimiter,
+  positiveNumber,
+});
 
 // Agent A: partner voucher pools (a reseller's single-use codes), in
 // server/routes/vouchers.js.
@@ -4205,6 +4219,309 @@ const payInitCollectionRate = makeRateLimiter({
   windowMs: 10 * 60 * 1000,
   maxKeys: 10000,
 });
+// --- BUYME GIFT VOUCHERS in the payment block (Agent A) -----------------------
+// Rules: server/gift-vouchers.js. Store: server/stores/gift-vouchers.js. The buyer
+// ADDS vouchers on the checkout (server/routes/gift-vouchers.js); nothing is taken
+// from a voucher until the order is paid:
+//   • vouchers cover everything → pay/init redeems them at once (payWithGift);
+//   • a card part remains → the card window opens on the remainder only, and the
+//     vouchers are redeemed once that charge settles (settleVerifiedPayment →
+//     finishGiftAfterCard), before the order is marked paid.
+// A voucher that comes up short leaves the order UNPAID with what was taken kept
+// on it (giftCredit counts it on the next pay/init); the owner is alerted and the
+// buyer is sent her pay link for the difference. The card charge is not undone.
+
+const round2 = (n) => Math.round(Number(n) * 100) / 100;
+
+// Money already taken toward this unpaid order: vouchers redeemed (net of what
+// went back) and card parts that settled beside them.
+function giftCredit(order) {
+  if (!order) return 0;
+  const gs = order.gift_settle;
+  const cards = gs && Array.isArray(gs.cards) ? gs.cards : [];
+  const card = cards.reduce((sum, k) => sum + (Number(k.charged) || 0), 0);
+  return round2(giftRules.redeemedTotal(order.gift_vouchers) + card);
+}
+
+// What the vouchers on this order will cover of `charged`, re-reading every
+// balance first (a voucher can be spent elsewhere between "add" and "pay").
+// Returns { credit, lines, covered, remainder } or { status, refusal }.
+async function prepareGift(c, order, charged) {
+  const gs = order.gift_settle;
+  if (gs && gs.state === 'redeeming') {
+    return { status: 409, refusal: { error: 'gift_in_progress' } };
+  }
+  const credit = giftCredit(order);
+  const due = Math.max(0, round2(charged - credit));
+  const holds = giftVouchers.enabled() ? db.giftHoldsForRedeem(c.id) : [];
+  if (!holds.length || due <= 0) return { credit, lines: [], covered: 0, remainder: due };
+  let changed = false;
+  for (const h of holds) {
+    let r;
+    try {
+      r = await multipass.getBudget(h.code);
+    } catch (e) {
+      console.error(
+        '[gift-voucher] ' + db.orderRef(c) + ': balance re-check failed: ' + ((e && e.message) || e)
+      );
+      return {
+        status: 502,
+        refusal: {
+          error: 'gift_unavailable',
+          message: settings.get('gift_voucher', 'error_unavailable'),
+        },
+      };
+    }
+    const balance = r.ok ? Number(r.balance) || 0 : 0;
+    if (balance < h.amount) {
+      changed = true;
+      if (balance > 0) db.updateGiftHold(c.id, h.id, { amount: balance, balance });
+      else db.removeGiftHold(c.id, h.id);
+    }
+  }
+  if (changed) {
+    return {
+      status: 409,
+      refusal: {
+        error: 'gift_changed',
+        message: settings.get('gift_voucher', 'balance_changed'),
+        gift: db.giftHolds(c.id),
+      },
+    };
+  }
+  const alloc = giftRules.allocate(due, holds);
+  const lines = alloc.lines
+    .filter((l) => l.amount > 0)
+    .map((l) => {
+      const h = holds.find((x) => x.id === l.id);
+      return { id: h.id, code: h.code, last4: h.last4, amount: l.amount, company_id: h.company_id };
+    });
+  return { credit, lines, covered: alloc.covered, remainder: alloc.remainder };
+}
+
+// Redeem these lines now, under a fresh run id, and record what happened.
+async function redeemGiftLines(c, lines, run, total) {
+  const out = await giftRules.redeemAll({
+    client: multipass,
+    lines,
+    total,
+    orderRef: db.orderRef(c) + '-' + run,
+    persist: (i, state) =>
+      db.setGiftSettle(c.id, { inflight: { line: i + 1, last4: lines[i].last4, ...state } }),
+  });
+  db.recordGiftRedemptions(c.id, out.records);
+  // A hold whose line was attempted is done with, either way: the code is not
+  // kept. One not attempted (an earlier voucher came up short) stays for the buyer.
+  db.dropGiftHolds(
+    c.id,
+    lines.filter((l, i) => out.records[i].status !== 'not_attempted').map((l) => l.id)
+  );
+  db.setGiftSettle(c.id, {
+    state: out.missing > 0 ? 'short' : 'done',
+    inflight: null,
+    missing: out.missing,
+    finished_at: new Date().toISOString(),
+  });
+  return out;
+}
+
+function sendGiftAlert(subject, lines) {
+  try {
+    notify
+      .sendSystemAlert(subject, lines)
+      .then((ok) => ok || alertOwnerViaWhatsApp(subject, lines))
+      .catch(() => {});
+  } catch (e) {
+    console.error('[gift-voucher] alert failed: ' + ((e && e.message) || e));
+  }
+}
+
+const giftLine = (r) =>
+  '• שובר ****' +
+  r.last4 +
+  ': ' +
+  (r.status === 'redeemed'
+    ? 'מומש ' + r.approved + ' ₪ מתוך ' + r.requested + ' ₪ (מולטיפאס ' + r.mltp_tx_id + ')'
+    : r.status === 'unknown'
+      ? 'לא ידוע אם מומש (' + r.requested + ' ₪, ' + r.pos_tran_id + ') — לבדוק במולטיפאס'
+      : r.status === 'not_attempted'
+        ? 'לא נוסה (' + r.requested + ' ₪)'
+        : 'נדחה (' + r.requested + ' ₪)');
+
+// A redemption came up short: the order stays unpaid. The owner gets every
+// voucher's outcome; the buyer gets her pay link, where only the difference is due.
+function reportGiftShort(c, missing, records) {
+  const base = paymentBaseUrl();
+  const fresh = db.getCollection(c.id) || c;
+  const cards = (fresh.order.gift_settle && fresh.order.gift_settle.cards) || [];
+  const lines = [
+    'הזמנה: ' + db.orderRef(fresh),
+    'המימוש מהשוברים לא הושלם, וההזמנה לא סומנה כשולמה.',
+    'חסר: ' + missing + ' ₪.',
+    ...records.map(giftLine),
+    ...cards.map(
+      (k) => 'אשראי שכבר נגבה: ' + k.charged + ' ₪ (עסקה ' + k.transaction_id + '). לא בוטל.'
+    ),
+    base
+      ? 'קישור התשלום של הלקוח/ה (נשלח אליו/ה במייל): ' +
+        base +
+        '/collect.html?c=' +
+        fresh.id +
+        '&k=' +
+        fresh.owner_token
+      : '',
+    'אפשר גם לסמן את ההזמנה כשולמה ידנית.',
+  ].filter(Boolean);
+  sendGiftAlert('מימוש שובר מתנה לא הושלם', lines);
+  if (base) notify.sendPaymentReminder(fresh, base).catch(() => {});
+}
+
+// Until a tax document can be issued for the voucher part automatically
+// (server/MULTIPASS.md), the owner issues it by hand from this alert.
+function reportGiftInvoice(c, cardTotal) {
+  const fresh = db.getCollection(c.id) || c;
+  const redeemed = (fresh.order.gift_vouchers || []).filter((r) => r.status === 'redeemed');
+  if (!redeemed.length) return;
+  const lines = [
+    'הזמנה: ' + db.orderRef(fresh),
+    'שולמה בשובר מתנה' +
+      (cardTotal > 0 ? ' ובאשראי' : '') +
+      '. צריך להוציא חשבונית מס על כל הסכום.',
+    'בשוברים: ' + giftRules.redeemedTotal(fresh.order.gift_vouchers) + ' ₪',
+    'באשראי: ' + (cardTotal || 0) + ' ₪',
+    ...redeemed.map(
+      (r) =>
+        '• ****' +
+        r.last4 +
+        ': ' +
+        r.approved +
+        ' ₪, מולטיפאס ' +
+        r.mltp_tx_id +
+        ', חברה ' +
+        (r.company_id ?? '—')
+    ),
+  ];
+  sendGiftAlert('הזמנה בשובר מתנה: חשבונית ידנית', lines);
+}
+
+// A run a restart cut off: not resumed (a second send could redeem twice), told.
+function reportGiftInterrupted(cid) {
+  const c = db.getCollection(cid);
+  if (!c || !c.order) return;
+  const gs = c.order.gift_settle || {};
+  const f = gs.inflight;
+  sendGiftAlert(
+    'מימוש שובר מתנה נקטע',
+    [
+      'הזמנה: ' + db.orderRef(c),
+      'השרת הופעל מחדש באמצע מימוש שוברים. ההזמנה לא סומנה כשולמה, ולא נשלח מימוש נוסף.',
+      f
+        ? 'הפעולה האחרונה: שובר ****' +
+          f.last4 +
+          ', ' +
+          f.pos_tran_id +
+          ' — לבדוק במולטיפאס אם נקלטה.'
+        : '',
+      ...(gs.cards || []).map(
+        (k) => 'אשראי שכבר נגבה: ' + k.charged + ' ₪ (עסקה ' + k.transaction_id + ').'
+      ),
+    ].filter(Boolean)
+  );
+}
+for (const id of db.interruptGiftSettles()) reportGiftInterrupted(id);
+
+// Redemptions running after a card settle, so a test (and nothing else) can wait
+// for them: app.giftIdle().
+const giftJobs = new Set();
+function trackGiftJob(p) {
+  giftJobs.add(p);
+  p.finally(() => giftJobs.delete(p));
+}
+
+// The vouchers cover everything still due: redeem now, and on success the order
+// is paid exactly as a free (100%-coupon) one is.
+async function payWithGift(req, res, c, ctx) {
+  const { gift, charged, couponCode, discountPct, voucher, voucherCredit, adCtx, base } = ctx;
+  if (gift.lines.length) {
+    const run = crypto.randomBytes(3).toString('hex');
+    if (!db.beginGiftSettle(c.id, { run }))
+      return res.status(409).json({ error: 'gift_in_progress' });
+    const out = await redeemGiftLines(c, gift.lines, run, round2(charged - gift.credit));
+    if (out.missing > 0) {
+      reportGiftShort(c, out.missing, out.records);
+      return res.status(409).json({
+        error: 'gift_short',
+        message: settings.get('gift_voucher', 'short'),
+        missing: out.missing,
+        gift: db.giftHolds(c.id),
+      });
+    }
+  }
+  const fresh = db.getCollection(c.id);
+  const cards = (fresh.order.gift_settle && fresh.order.gift_settle.cards) || [];
+  const cardTotal = round2(cards.reduce((s, k) => s + (Number(k.charged) || 0), 0));
+  const last = cards[cards.length - 1];
+  db.markPaid(c.id, {
+    method: last ? last.method : 'gift',
+    transactionId: last ? last.transaction_id : undefined,
+    approvalNo: last ? last.approval_no : undefined,
+    charged_total: cardTotal,
+    coupon: couponCode,
+    discount_pct: couponCode && !voucher ? discountPct : null,
+    voucher_credit: voucher ? voucherCredit : null,
+    metaCtx: adCtx,
+    metaClaim: Boolean(adCtx),
+  });
+  if (couponCode) db.incrementCouponUses(couponCode);
+  try {
+    if (adCtx) sendPurchaseToMeta(c.id, adCtx, { preclaimed: true });
+  } catch (e) {
+    console.error('[meta-capi] ' + c.id + ': ' + ((e && e.message) || e));
+  }
+  onOrderPaid(c.id, base, cardTotal);
+  reportGiftInvoice(c, cardTotal);
+  return res.json({ paid: true, gift: true, total: 0 });
+}
+
+// The card part of a voucher order has settled: redeem its vouchers, then settle
+// the order. Runs after the sweep or callback has answered.
+async function finishGiftAfterCard(token, run) {
+  const match = db.findPaySession(token);
+  if (!match) return;
+  const c = match.collection;
+  const session = match.session;
+  const holds = db.giftHoldsForRedeem(c.id);
+  let lost = 0;
+  const lines = [];
+  for (const g of session.gift || []) {
+    const h = holds.find((x) => x.id === g.id);
+    if (h) lines.push({ ...g, code: h.code, company_id: h.company_id });
+    else lost = round2(lost + Number(g.amount));
+  }
+  const out = lines.length
+    ? await redeemGiftLines(
+        c,
+        lines,
+        run,
+        round2(Number(session.charged_total) + Number(session.gift_total))
+      )
+    : { records: [], missing: 0 };
+  const missing = round2(out.missing + lost);
+  if (missing > 0) {
+    db.setGiftSettle(c.id, { state: 'short', missing });
+    return reportGiftShort(c, missing, out.records);
+  }
+  const again = db.findPaySession(token);
+  const card = (again.collection.order.gift_settle.cards || []).find((k) => k.token === token);
+  settleVerifiedPayment(again, {
+    method: card.method,
+    transactionId: card.transaction_id,
+    approvalNo: card.approval_no,
+    voucherNo: card.voucher_no,
+    giftDone: true,
+  });
+}
+
 app.post('/api/collections/:id/pay/init', async (req, res) => {
   const provider = cardProvider();
   const base = paymentBaseUrl();
@@ -4350,6 +4667,36 @@ app.post('/api/collections/:id/pay/init', async (req, res) => {
   // there. Null when the Conversions API is not armed.
   const adCtx = metaAdContext(req, b);
 
+  // BUYME GIFT VOUCHERS come LAST in the pricing order (price × copies, coupon,
+  // shipping, then vouchers), and take only what is still due after anything
+  // already paid toward this order (giftCredit). Balances are re-read first: a
+  // voucher spent elsewhere since "add" comes back as gift_changed, so the buyer
+  // sees the new amount before any card window opens.
+  let gift = null;
+  if (charged > 0 && (giftVouchers.enabled() || order.gift_settle || order.gift_vouchers)) {
+    gift = await prepareGift(c, order, charged);
+    if (gift.refusal) return res.status(gift.status).json(gift.refusal);
+    if (gift.remainder <= 0) {
+      if (db.hasInFlightRealSession(order)) {
+        return res
+          .status(409)
+          .json({ error: 'יש תשלום פתוח — סגרו את חלון התשלום לפני מימוש שובר' });
+      }
+      return payWithGift(req, res, c, {
+        gift,
+        charged,
+        couponCode,
+        discountPct,
+        voucher,
+        voucherCredit,
+        adCtx,
+        base,
+      });
+    }
+  }
+  // What the card is charged: the whole charge, or what the vouchers leave.
+  const toCharge = gift ? gift.remainder : charged;
+
   // Free order (a coupon discounts it to <= 0): skip PeleCard entirely, mark it
   // paid now, count the coupon use, and tell the client it's paid. BUT NOT while a
   // real (non-free) card session is still in flight — otherwise the customer could
@@ -4408,7 +4755,7 @@ app.post('/api/collections/:id/pay/init', async (req, res) => {
   }
   try {
     const { url, transactionId } = await provider.init({
-      amountNis: charged,
+      amountNis: toCharge,
       paramToken,
       urls: paymentUrls(base, paramToken),
       buyer: { email: c.owner_email, phone: c.owner_phone },
@@ -4419,7 +4766,13 @@ app.post('/api/collections/:id/pay/init', async (req, res) => {
     db.recordPaymentInit(req.params.id, {
       paramToken,
       transactionId,
-      charged_total: charged,
+      charged_total: toCharge,
+      // The vouchers this window's charge leaves room for (no codes: those stay
+      // in the holds), redeemed once the card part settles.
+      gift:
+        gift && gift.lines.length
+          ? gift.lines.map(({ id, last4, amount }) => ({ id, last4, amount }))
+          : null,
       coupon: couponCode,
       discount_pct: couponCode && !voucher ? discountPct : null,
       voucherCredit: voucher ? voucherCredit : null,
@@ -4430,7 +4783,7 @@ app.post('/api/collections/:id/pay/init', async (req, res) => {
       // it, rather than refusing a charge the buyer made correctly.
       feeAtInit: Number(order.delivery_fee) || 0,
     });
-    res.json({ url, total: order.total, charged });
+    res.json({ url, total: order.total, charged: toCharge });
   } catch (e) {
     // No window opened, so THIS window's part of the hold goes. Only this one:
     // an earlier window of the same collection may still be settling with it.
@@ -4449,7 +4802,7 @@ app.post('/api/collections/:id/pay/init', async (req, res) => {
         ': ' +
         provider.NAME +
         ' pay/init failed for ' +
-        charged +
+        toCharge +
         ' \u20aa \u2014 no payment window opened, nothing pending: ' +
         ((e && e.message) || e)
     );
@@ -4781,7 +5134,7 @@ function reportUnsettledCallback(match, tx) {
 // already proven the charge belongs to that session and is for its amount.
 // Idempotent on each purchase's own paid flag, because a provider may call twice.
 // The fee-moved notice it fires is defined directly below it.
-function settleVerifiedPayment(match, { method, transactionId, approvalNo, voucherNo }) {
+function settleVerifiedPayment(match, { method, transactionId, approvalNo, voucherNo, giftDone }) {
   const c = match.collection;
   const session = match.session;
   // Before any write: convergence and markPaid both move the numbers this reads.
@@ -4821,6 +5174,40 @@ function settleVerifiedPayment(match, { method, transactionId, approvalNo, vouch
     return true;
   }
   if (c.order.paid) return false;
+  // A window that left room for BUYME gift vouchers: its card part has settled,
+  // so the vouchers are redeemed NOW, and the order is paid only once they have
+  // come through (finishGiftAfterCard calls back in with giftDone). The card
+  // transaction counts as spent from this write on (db.isTransactionUsed).
+  if (!giftDone && Array.isArray(session.gift) && session.gift.length) {
+    const run = crypto.randomBytes(3).toString('hex');
+    const card = {
+      token: session.token,
+      method,
+      transaction_id: transactionId,
+      approval_no: approvalNo || null,
+      voucher_no: voucherNo || null,
+      charged: Number(session.charged_total),
+      at: new Date().toISOString(),
+    };
+    if (!db.beginGiftSettle(c.id, { run, card })) return false;
+    trackGiftJob(
+      finishGiftAfterCard(session.token, run).catch((e) =>
+        console.error('[gift-voucher] ' + db.orderRef(c) + ': ' + ((e && e.message) || e))
+      )
+    );
+    return true;
+  }
+  // Every card part on the order: this charge, plus any that settled earlier
+  // beside gift vouchers (a short redemption, then the buyer paid the rest).
+  const giftCards = (c.order.gift_settle && c.order.gift_settle.cards) || [];
+  const earlierCards = giftCards.filter((k) => String(k.transaction_id) !== String(transactionId));
+  const cardTotal =
+    Math.round(
+      (Number(session.charged_total) +
+        earlierCards.reduce((s, k) => s + (Number(k.charged) || 0), 0)) *
+        100
+    ) / 100;
+  const hasGift = !!(c.order.gift_vouchers && c.order.gift_vouchers.length);
   // metaClaim: the Meta report is claimed inside THIS write. The alternative
   // was a second synchronous whole-store write on the hot path of a charge
   // that has just cleared, for a measurement side-effect.
@@ -4831,7 +5218,7 @@ function settleVerifiedPayment(match, { method, transactionId, approvalNo, vouch
     approvalNo,
     voucherNo,
     token: session.token,
-    charged_total: session.charged_total,
+    charged_total: cardTotal,
     coupon: session.coupon,
     discount_pct: session.discount_pct,
     voucher_credit: session.voucher_credit,
@@ -4848,7 +5235,8 @@ function settleVerifiedPayment(match, { method, transactionId, approvalNo, vouch
   // charged for THIS session (never the pre-coupon order.total). Gated on
   // email being configured inside onOrderPaid, and fire-and-forget — a failed
   // send must never turn a successful charge into a failed callback.
-  onOrderPaid(c.id, paymentBaseUrl(), session.charged_total);
+  onOrderPaid(c.id, paymentBaseUrl(), cardTotal);
+  if (hasGift) reportGiftInvoice(c, cardTotal);
   // Meta's copy of the sale, sent from HERE — the moment the money actually
   // landed, in a request made by the provider's server. Nothing about the
   // buyer's browser can suppress it: a closed tab, a blocked pixel and an in-app
@@ -6525,6 +6913,7 @@ module.exports = app;
 // hour), for tests: a sweep can be run on demand instead of waiting for the
 // timers (which tests never start).
 module.exports.tranzilaSweeper = tranzilaSweeper;
+module.exports.giftIdle = () => Promise.all([...giftJobs]);
 Object.defineProperty(module.exports, 'tranzilaAlertSends', {
   get: tranzilaAlertSends,
   enumerable: true,

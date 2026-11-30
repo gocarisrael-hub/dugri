@@ -25,6 +25,7 @@ const friendCouponRules = require('./friend-coupons');
 // node's crypto.
 const voucherRules = require('./vouchers');
 const vouchersStore = require('./stores/vouchers');
+const giftVouchersStore = require('./stores/gift-vouchers');
 // Reads words from per-collection files when the data file says they are there
 // (docs/storage-plan.md, phase 1a). Requires only fs and path.
 const wordFiles = require('./word-files');
@@ -469,6 +470,7 @@ function pushPaySession(
     priceKey,
     feeAtInit,
     voucherCredit,
+    gift,
   }
 ) {
   const p = holder || { sessions: [] };
@@ -506,6 +508,15 @@ function pushPaySession(
       // for no voucher. Kept so the settle path can recompute this window's charge
       // (expectedChargeNow) and so the order records the credit it was sold at.
       voucher_credit: Number(voucherCredit) > 0 ? Number(voucherCredit) : null,
+      // BUYME gift vouchers this window's charge leaves room for: [{ id, last4,
+      // amount }] (hold ids, never codes) and their sum. Redeemed once the card
+      // part settles (settleVerifiedPayment). Absent without vouchers.
+      ...(Array.isArray(gift) && gift.length
+        ? {
+            gift,
+            gift_total: Math.round(gift.reduce((s, g) => s + Number(g.amount) * 100, 0)) / 100,
+          }
+        : {}),
       resolved: false,
       // Per-session timestamp: bounds the in-flight window (see TTL) and is the
       // basis for evicting only OLD, RESOLVED sessions when over the cap.
@@ -2419,6 +2430,16 @@ const db = {
     // UNPAID order is re-set — an in-flight pay session must still be matchable
     // even if the owner tweaks the version/address before completing payment.
     const prevPelecard = c.order && !c.order.paid ? c.order.pelecard || null : null;
+    // Gift vouchers already redeemed toward this unpaid order, and the card part
+    // that settled beside them (server/stores/gift-vouchers.js). That is money
+    // taken: a re-set order still owes only the rest, so they survive it.
+    const prevGift =
+      c.order && !c.order.paid
+        ? {
+            ...(c.order.gift_vouchers ? { gift_vouchers: c.order.gift_vouchers } : {}),
+            ...(c.order.gift_settle ? { gift_settle: c.order.gift_settle } : {}),
+          }
+        : {};
     // How many copies of the same deck. Absent means "don't change it" on a
     // re-submit (an address edit must not silently reset the count to 1) and 1 on
     // a fresh order.
@@ -2490,6 +2511,7 @@ const db = {
       source: admin ? 'admin' : (existing && existing.source) || 'public',
       // Pending card-payment handshake (PeleCard); null until pay/init runs.
       pelecard: prevPelecard,
+      ...prevGift,
     };
     saveDb();
     return c.order;
@@ -2514,11 +2536,13 @@ const db = {
       priceKey,
       feeAtInit,
       voucherCredit,
+      gift,
     } = {}
   ) {
     const c = this.getCollection(id);
     if (!c || !c.order) return false;
     c.order.pelecard = pushPaySession(c.order.pelecard, {
+      gift,
       paramToken,
       transactionId,
       charged_total,
@@ -2710,6 +2734,10 @@ const db = {
       const o = c.order;
       if (!o) return false;
       if (o.paid_method === method && String(o.paid_transaction_id) === id) return true;
+      // The card part of a gift-voucher order, settled while its vouchers are
+      // redeemed (server/stores/gift-vouchers.js): spent from that moment.
+      const gcards = (o.gift_settle && o.gift_settle.cards) || [];
+      if (gcards.some((k) => k.method === method && String(k.transaction_id) === id)) return true;
       const sh = o.shipping;
       return !!(sh && sh.paid_method === method && String(sh.paid_transaction_id) === id);
     });
@@ -3516,6 +3544,9 @@ const db = {
 
   // Agent A: the owner's entries on the revenue page, in server/stores/commerce.js.
   ...commerceStore.revenueBlock({ _db, saveDb, nowIso }),
+
+  // Agent A: BUYME gift vouchers (Multipass), in server/stores/gift-vouchers.js.
+  ...giftVouchersStore.giftVouchersBlock({ _db, saveDb, uid, nowIso }),
 
   // Agent A: the owner's "add delivery" payment link for an order already
   // closed for production, in server/stores/delivery-link.js.

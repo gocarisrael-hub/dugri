@@ -334,6 +334,7 @@ const REGISTRY = {
         ownerLink: 'קישור לניהול', // "קישור לניהול: <url>"
         currency: '₪', // amount unit
         freeCoupon: 'קופון 100%', // shown for a fully-free (0 ₪) order
+        giftVoucher: 'שובר מתנה', // the part a BUYME gift voucher paid: "שובר מתנה: <n> ₪"
         qrCoupon: 'קופון QR מהקופסה', // owner order-detail: a code claimed from a box QR paid
         buyerPackage: '· חבילה', // buyer confirmation: "· חבילה: <label>"
         buyerPrice: '· מחיר', // buyer confirmation: "· מחיר: <n> ₪"
@@ -817,6 +818,64 @@ const REGISTRY = {
   // Arrays REPLACE on override (get() returns the owner's whole list, or the seed
   // default), so add/delete is just saving the new array. Validated on write by
   // reminders.validateReminders (wired into validateValue via kind:'reminders').
+  // --- BUYME gift vouchers (Multipass) (Agent A) ------------------------------
+  // The voucher field on the checkout (server/routes/gift-vouchers.js). OFF until
+  // Multipass approve the implementation; and even on, the field shows only when
+  // every MULTIPASS_* variable is set. The field's fixed labels are edited in place
+  // on the page (data-edit); these are the messages the server answers with.
+  gift_voucher: {
+    enabled: { kind: 'flag', tokens: [], default: false },
+    error_invalid: {
+      kind: 'text',
+      tokens: [],
+      max: 120,
+      default: 'מספר השובר לא תקין. מקלידים ספרות בלבד',
+    },
+    error_refused: {
+      kind: 'text',
+      tokens: [],
+      max: 160,
+      default: 'לא הצלחנו לאמת את השובר. בדקו את המספר ונסו שוב',
+    },
+    error_unavailable: {
+      kind: 'text',
+      tokens: [],
+      max: 160,
+      default: 'בדיקת השוברים לא זמינה כרגע. נסו שוב בעוד רגע',
+    },
+    error_amount: {
+      kind: 'text',
+      tokens: [],
+      max: 160,
+      default: 'הסכום למימוש לא יכול להיות גבוה מהיתרה בשובר',
+    },
+    error_duplicate: { kind: 'text', tokens: [], max: 120, default: 'השובר הזה כבר נוסף להזמנה' },
+    blocked: {
+      kind: 'text',
+      tokens: [],
+      max: 120,
+      default: 'יותר מדי ניסיונות, נסו שוב בעוד כמה דקות',
+    },
+    balance_note: {
+      kind: 'text',
+      tokens: ['balance'],
+      max: 80,
+      default: 'יתרה בשובר: {balance} ₪',
+    },
+    balance_changed: {
+      kind: 'text',
+      tokens: [],
+      max: 200,
+      default: 'היתרה באחד השוברים השתנתה, אז עדכנו את הסכום. בדקו ולחצו שוב לתשלום',
+    },
+    short: {
+      kind: 'text',
+      tokens: [],
+      max: 240,
+      default:
+        'לא כל הסכום ירד מהשובר. מה שכן ירד נשמר להזמנה, ונשאר לשלם את ההפרש באשראי או בשובר נוסף',
+    },
+  },
   // --- SMS, sent from the owner's own phone -----------------------------------
   // An SMS gateway app on an Android handset with her SIM polls the outbox and
   // sends. The server never talks to a carrier and never pays per message; what
