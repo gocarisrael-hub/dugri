@@ -4322,8 +4322,19 @@ async function redeemGiftLines(c, lines, run, total) {
     lines,
     total,
     orderRef: db.orderRef(c) + '-' + run,
+    // The attempt in flight, with which hold it spends and how much: if a restart
+    // cuts it off, this is what the owner rules on (POST …/gift/resolve).
     persist: (i, state) =>
-      db.setGiftSettle(c.id, { inflight: { line: i + 1, last4: lines[i].last4, ...state } }),
+      db.setGiftSettle(c.id, {
+        inflight: {
+          line: i + 1,
+          last4: lines[i].last4,
+          hold_id: lines[i].id,
+          amount: lines[i].amount,
+          company_id: lines[i].company_id == null ? null : lines[i].company_id,
+          ...state,
+        },
+      }),
     // Each line's outcome is written the moment it is known, and its hold (the
     // full code) dropped with it: a restart after this line cannot redeem it
     // again. A line not attempted (an earlier one came up short) keeps its hold.
@@ -4448,12 +4459,6 @@ function reportGiftInterrupted(cid) {
     ].filter(Boolean)
   );
 }
-for (const id of db.interruptGiftSettles()) reportGiftInterrupted(id);
-// Abandoned holds (full codes) go after a day, whether or not anyone opens the
-// collection again: once at boot, then hourly.
-db.sweepGiftHolds();
-setInterval(() => db.sweepGiftHolds(), 60 * 60 * 1000).unref();
-
 // Redemptions running after a card settle, so a test (and nothing else) can wait
 // for them: app.giftIdle().
 const giftJobs = new Set();
@@ -4461,6 +4466,57 @@ function trackGiftJob(p) {
   giftJobs.add(p);
   p.finally(() => giftJobs.delete(p));
 }
+
+// An interrupted run's attempt in flight: ask Multipass once what became of it
+// (GetLastOperation, trusted only for our own PosTranId) so the owner's ruling
+// starts from a definite answer when there is one, then DROP that line's full
+// code either way. The owner rules with POST /api/admin/collections/:id/gift/resolve.
+async function settleInterrupted(cid) {
+  const c = db.getCollection(cid);
+  const f = c && c.order && c.order.gift_settle && c.order.gift_settle.inflight;
+  if (f && f.hold_id) {
+    const hold = db.giftHoldsForRedeem(cid).find((h) => h.id === f.hold_id);
+    let suggestion = { known: false };
+    if (hold && multipass.isConfigured()) {
+      try {
+        const last = await multipass.getLastOperation(hold.code);
+        if (!last.found) suggestion = { known: false, note: 'nothing found' };
+        else if (last.posTranId === f.pos_tran_id && last.ok) {
+          suggestion = {
+            known: true,
+            redeemed: true,
+            approved: Number(last.approved) || 0,
+            mltp_tx_id: last.mltpTransactionId || null,
+          };
+        } else if (last.posTranId === f.pos_tran_id) {
+          suggestion = {
+            known: true,
+            redeemed: false,
+            error: String(last.error || '').slice(0, 200),
+          };
+        } else {
+          suggestion = { known: false, note: 'last operation is not ours' };
+        }
+      } catch (e) {
+        suggestion = { known: false, note: 'lookup failed' };
+      }
+    }
+    db.setGiftSettle(cid, { inflight: { ...f, suggestion } });
+    db.dropGiftHolds(cid, [f.hold_id]);
+  }
+  reportGiftInterrupted(cid);
+}
+for (const id of db.interruptGiftSettles()) {
+  trackGiftJob(
+    settleInterrupted(id).catch((e) =>
+      console.error('[gift-voucher] interrupted ' + id + ': ' + ((e && e.message) || e))
+    )
+  );
+}
+// Abandoned holds (full codes) go after a day, whether or not anyone opens the
+// collection again: once at boot, then hourly.
+db.sweepGiftHolds();
+setInterval(() => db.sweepGiftHolds(), 60 * 60 * 1000).unref();
 
 // The vouchers cover everything still due: redeem now, and on success the order
 // is paid exactly as a free (100%-coupon) one is.
@@ -6990,6 +7046,7 @@ module.exports = app;
 module.exports.tranzilaSweeper = tranzilaSweeper;
 module.exports.giftIdle = () => Promise.all([...giftJobs]);
 module.exports.settleVerifiedPayment = settleVerifiedPayment;
+module.exports.settleInterrupted = settleInterrupted;
 Object.defineProperty(module.exports, 'tranzilaAlertSends', {
   get: tranzilaAlertSends,
   enumerable: true,

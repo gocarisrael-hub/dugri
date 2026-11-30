@@ -192,15 +192,32 @@ function registerGiftVouchers(
   return { enabled };
 }
 
-// The owner, after checking an interrupted run in Multipass: lets the order take
-// payments again. What the run did is already on the order line by line.
+// An interrupted redemption, for the owner: what was in flight when the server
+// restarted (and what Multipass said about it at boot, when it gave a definite
+// answer for our own PosTranId), and her ruling on it.
+//   GET  /api/admin/collections/:id/gift/resolve
 //   POST /api/admin/collections/:id/gift/resolve
+//        { verdict: 'redeemed', approved, mltp_tx_id } | { verdict: 'not_redeemed' }
+// The ruling is recorded on the order and the line's hold dropped either way, so
+// the next pay/init can never redeem that attempt a second time.
 function registerGiftResolve(app, { requireAdmin, db }) {
+  app.get('/api/admin/collections/:id/gift/resolve', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const c = db.getCollection(req.params.id);
+    const gs = c && c.order && c.order.gift_settle;
+    if (!gs || gs.state !== 'interrupted')
+      return res.status(404).json({ error: 'nothing interrupted' });
+    res.json({ inflight: gs.inflight || null, cards: gs.cards || [] });
+  });
   app.post('/api/admin/collections/:id/gift/resolve', (req, res) => {
     if (!requireAdmin(req, res)) return;
-    if (!db.resolveGiftInterruption(req.params.id)) {
-      return res.status(409).json({ error: 'nothing interrupted' });
-    }
+    const b = req.body || {};
+    const out = db.resolveGiftInterruption(req.params.id, {
+      verdict: b.verdict,
+      approved: b.approved,
+      mltpTxId: b.mltp_tx_id,
+    });
+    if (out.error) return res.status(out.error === 'nothing interrupted' ? 409 : 400).json(out);
     res.json({ ok: true, gift_settle: db.getCollection(req.params.id).order.gift_settle });
   });
 }

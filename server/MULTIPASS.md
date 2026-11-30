@@ -147,7 +147,13 @@ only adds the voucher to the order as a hold.
    unknown. The run is marked `interrupted` at boot and the owner is told which
    attempt that was. While interrupted, pay/init refuses (`gift_interrupted`) and a
    card charge that lands is kept once but redeems nothing, until the owner checks
-   Multipass and resolves it (`POST /api/admin/collections/:id/gift/resolve`).
+   Multipass and rules on the attempt that was in flight. At boot that attempt is
+   looked up once (`GetLastOperation`, trusted only for our own `PosTranId`) to
+   pre-fill her ruling, and its full code is dropped either way.
+   `GET /api/admin/collections/:id/gift/resolve` shows it;
+   `POST` with `{ verdict: 'redeemed', approved, mltp_tx_id }` or
+   `{ verdict: 'not_redeemed' }` records the ruling on the order like any
+   redemption, so the next pay/init can never redo it.
 8. **One card charge pays once.** A card part recorded beside the order's vouchers
    is never added again: a replayed callback or a second sweep for it settles
    nothing.

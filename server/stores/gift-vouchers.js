@@ -175,17 +175,55 @@ function giftVouchersBlock({ _db, saveDb, uid, nowIso, now = () => Date.now() })
       return true;
     },
 
-    // The owner has checked an interrupted run in Multipass and recorded what it
-    // did: the order can take payments again.
-    resolveGiftInterruption(cid) {
+    // The owner has checked an interrupted run in Multipass and rules on the
+    // attempt that was in flight: `redeemed` (with what Multipass approved and its
+    // transaction id) or `not_redeemed`. The ruling is recorded on the order like
+    // any redemption, the line's hold is dropped either way, and the order can
+    // take payments again. Without an attempt in flight no ruling is needed.
+    resolveGiftInterruption(cid, { verdict, approved, mltpTxId } = {}) {
       const c = _db.collections.find((x) => x.id === cid);
       const gs = c && c.order && c.order.gift_settle;
-      if (!gs || gs.state !== 'interrupted') return false;
+      if (!gs || gs.state !== 'interrupted') return { error: 'nothing interrupted' };
+      const f = gs.inflight;
+      if (f) {
+        if (verdict !== 'redeemed' && verdict !== 'not_redeemed')
+          return { error: 'verdict_required' };
+        const amt = Number(approved);
+        if (verdict === 'redeemed' && !(amt > 0 && amt <= Number(f.amount || Infinity))) {
+          return { error: 'amount' };
+        }
+        if (verdict === 'redeemed' && !/^\d+$/.test(String(mltpTxId || ''))) {
+          return { error: 'mltp_tx_id' };
+        }
+        const at = nowIso();
+        c.order.gift_vouchers = [
+          ...(c.order.gift_vouchers || []),
+          {
+            last4: f.last4,
+            requested: Number(f.amount) || 0,
+            approved: verdict === 'redeemed' ? Math.round(amt * 100) / 100 : 0,
+            mltp_tx_id: verdict === 'redeemed' ? String(mltpTxId) : null,
+            pos_tran_id: f.pos_tran_id || null,
+            company_id: f.company_id == null ? null : f.company_id,
+            status: verdict === 'redeemed' ? 'redeemed' : 'refused',
+            redeemed_at: verdict === 'redeemed' ? at : null,
+            cancelled_at: null,
+            refunds: [],
+            resolved_by_owner: at,
+          },
+        ];
+        if (f.hold_id && holdsMap()[cid]) {
+          const keep = holdsMap()[cid].filter((h) => h.id !== f.hold_id);
+          if (keep.length) holdsMap()[cid] = keep;
+          else delete holdsMap()[cid];
+        }
+      }
       gs.state = 'resolved';
       gs.resolved_at = nowIso();
+      gs.resolved_inflight = f || null;
       gs.inflight = null;
       saveDb();
-      return true;
+      return { ok: true };
     },
 
     // A card window whose purchase came up short: no longer "in flight", so the

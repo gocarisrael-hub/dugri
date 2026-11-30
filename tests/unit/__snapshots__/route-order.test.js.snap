@@ -63,6 +63,7 @@ exports[`route registration order > matches the pinned table 1`] = `
   "POST /api/collections/:id/gift/check",
   "POST /api/collections/:id/gift/add",
   "POST /api/collections/:id/gift/remove",
+  "GET /api/admin/collections/:id/gift/resolve",
   "POST /api/admin/collections/:id/gift/resolve",
   "GET /api/admin/partner-pools",
   "POST /api/admin/partner-pools",

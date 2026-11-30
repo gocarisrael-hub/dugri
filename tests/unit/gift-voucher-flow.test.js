@@ -558,6 +558,117 @@ describe('review #788: a run a restart cut off', () => {
   });
 });
 
+// Review #788, round 2: the attempt that was in flight when the server stopped.
+describe('review #788: ruling on the attempt in flight', () => {
+  // Interrupt a run whose line DID reach Multipass and commit, with no answer
+  // recorded: exactly what a restart between send and reply leaves behind.
+  async function cutOff(c, code, { committed }) {
+    await gift(c, 'add', { code, amount: PDF });
+    db.setOrder(c.id, c.owner_token, { version: 'pdf' });
+    const hold = db.giftHoldsForRedeem(c.id)[0];
+    const pos = db.orderRef(db.getCollection(c.id)) + '-cut001-1-1';
+    db.beginGiftSettle(c.id, { run: 'cut001' });
+    db.setGiftSettle(c.id, {
+      inflight: {
+        line: 1,
+        last4: hold.last4,
+        hold_id: hold.id,
+        amount: PDF,
+        company_id: 1006,
+        pos_tran_id: pos,
+        attempt: 1,
+        state: 'sending',
+      },
+    });
+    if (committed) {
+      mp.cards[code].balance -= PDF * 100;
+      mp.last[code] =
+        `<ResultId>0</ResultId><ApprovedSum>${PDF * 100}</ApprovedSum><MltpTransactionId>4242</MltpTransactionId>` +
+        `<CompanyId>1006</CompanyId><OperationCode>rcAddTransaction</OperationCode><PosTranId>${pos}</PosTranId>`;
+    }
+    db.interruptGiftSettles();
+    // The boot step (absent before this fix, which is the point of the test).
+    if (app.settleInterrupted) await app.settleInterrupted(c.id);
+    return pos;
+  }
+  const resolve = (c, body, key = process.env.ADMIN_KEY) =>
+    realFetch(base + `/api/admin/collections/${c.id}/gift/resolve?key=${key}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    }).then(async (r) => ({ status: r.status, body: await r.json() }));
+
+  it('the full code is dropped at once, and Multipass is asked what became of the attempt', async () => {
+    const c = db.createCollection('בטיסה');
+    const code = card(500);
+    await cutOff(c, code, { committed: true });
+    expect(
+      fs.readFileSync(path.join(process.env.DATA_DIR, 'dugri-data.json'), 'utf8')
+    ).not.toContain(code);
+    const view = await realFetch(
+      base + `/api/admin/collections/${c.id}/gift/resolve?key=${process.env.ADMIN_KEY}`
+    ).then((r) => r.json());
+    expect(view.inflight.suggestion).toMatchObject({
+      known: true,
+      redeemed: true,
+      approved: PDF,
+      mltp_tx_id: '4242',
+    });
+  });
+
+  // The buyer must never pay twice: the committed attempt is recorded, not redone.
+  it('ruled redeemed: recorded on the order, and the next pay/init takes nothing more from the voucher', async () => {
+    const c = db.createCollection('נקלט');
+    const code = card(500);
+    await cutOff(c, code, { committed: true });
+    const r = await resolve(c, { verdict: 'redeemed', approved: PDF, mltp_tx_id: '4242' });
+    expect(r.status).toBe(200);
+    // The money first: the attempt that committed is not redone, so the voucher
+    // loses nothing more and the buyer pays once.
+    const before = mp.cards[code].balance;
+    const pay = await payInit(c);
+    expect(mp.sent).toHaveLength(0);
+    expect(mp.cards[code].balance).toBe(before);
+    expect(pay.body).toMatchObject({ paid: true });
+    expect(db.getCollection(c.id).order.gift_vouchers).toEqual([
+      expect.objectContaining({
+        approved: PDF,
+        mltp_tx_id: '4242',
+        status: 'redeemed',
+        resolved_by_owner: expect.any(String),
+      }),
+    ]);
+  });
+
+  it('ruled not redeemed: the hold is gone and the card pays the whole order', async () => {
+    const c = db.createCollection('לא נקלט');
+    const code = card(500);
+    await cutOff(c, code, { committed: false });
+    const r = await resolve(c, { verdict: 'not_redeemed' });
+    expect(r.status).toBe(200);
+    expect(db.getCollection(c.id).order.gift_vouchers[0]).toMatchObject({
+      status: 'refused',
+      approved: 0,
+    });
+    const pay = await payInit(c);
+    expect(pay.status).toBe(200);
+    expect(pay.body.charged).toBe(PDF);
+    expect(mp.sent).toHaveLength(0);
+  });
+
+  it('a redeemed ruling needs the amount and Multipass transaction id', async () => {
+    const c = db.createCollection('בלי מזהה');
+    await cutOff(c, card(500), { committed: true });
+    expect((await resolve(c, {})).body.error).toBe('verdict_required');
+    expect((await resolve(c, { verdict: 'redeemed', approved: PDF })).body.error).toBe(
+      'mltp_tx_id'
+    );
+    expect(
+      (await resolve(c, { verdict: 'redeemed', approved: PDF + 1, mltp_tx_id: '1' })).body.error
+    ).toBe('amount');
+  });
+});
+
 describe('review #788: one card charge pays once', () => {
   // (2) A replayed callback for a card part already recorded beside vouchers must
   // not add it again: each copy raised giftCredit until an underpaid order looked
