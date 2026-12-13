@@ -64,6 +64,14 @@ const CHARGE_TXN_TYPES = new Set(['DEBIT']);
 const CHARGE_TRANMODES = new Set(['A']);
 const CHARGE_PAYMENT_PLANS = new Set([1, 3]);
 
+// WHAT COUNTS AS MONEY GOING BACK. A refund as the terminal really reports one,
+// read from production rows on 2026-11-03 (see server/revenue.js): an EMPTY
+// txn_type and tranmode "C<index of the charge it refunds>", e.g. "C123456".
+// The docs' money-back names are kept too. A bare "C" with no index, or a "C…"
+// row that also carries some other type, is not this shape and stays reportable.
+const REFUND_TXN_TYPES = new Set(['CREDIT', 'CANCEL', 'REFUTE', 'REVERSAL']);
+const REFUND_TRANMODE = /^C\d+$/;
+
 function isConfigured() {
   return Boolean(TERMINAL && APP_KEY && SECRET);
 }
@@ -307,8 +315,16 @@ function verifyTransaction(tx, expected = {}) {
   return carriesToken(tx.raw, expected.token);
 }
 
+// Is this normalized row money going back to the buyer?
+function isRefund(tx) {
+  if (!tx) return false;
+  if (tx.txnType) return REFUND_TXN_TYPES.has(tx.txnType);
+  return REFUND_TRANMODE.test(tx.tranmode || '');
+}
+
 module.exports = {
   NAME,
+  isRefund,
   isConfigured,
   authHeaders,
   init,
