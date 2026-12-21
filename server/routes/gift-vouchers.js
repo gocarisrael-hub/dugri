@@ -247,8 +247,8 @@ function registerGiftResolve(app, { requireAdmin, db }) {
 // cancel or credit on that voucher until the owner has looked in Multipass and
 // said whether it landed (op/resolve), because a retry after a delete that did
 // land is refused by Multipass, which reads as `needs_code`, which credits the
-// whole amount a second time. For a credit she can ask Multipass first
-// (op/lookup, GetLastOperation matched to our own PosTranId).
+// whole amount a second time. She can ask Multipass first
+// (op/lookup: the voucher's history, GetLastTransactions, by our own PosTranId).
 function registerGiftVoucherAdmin(
   app,
   { requireAdmin, db, multipass, rules, crypto, israelMonth }
@@ -399,39 +399,54 @@ function registerGiftVoucherAdmin(
     return credit(res, f, b.code, b.amount);
   });
 
-  // The open op's outcome, from Multipass, for a credit: the owner types the full
-  // number (GetLastOperation is by card), and only an answer carrying OUR PosTranId
-  // counts. A delete leaves no PosTranId to match, so for it she reads the portal.
+  // The open op's outcome, from the voucher's recent history (GetLastTransactions,
+  // by card, so the owner types the full number; amounts in shekels):
+  //   • a credit: the row carrying OUR PosTranId — there and active means it
+  //     landed, at the amount it shows; not there (with the history not full)
+  //     means it did not;
+  //   • a delete: the ORIGINAL redemption's row (TranId = its MltpTransactionId)
+  //     — inactive, with a DeletedDate, means the cancel landed; still active
+  //     means it did not.
+  // Anything else (the lookup failed, the history full without the row) is no
+  // answer, and she reads the Multipass portal. Not GetLastOperation, which live
+  // did not see our own transactions at all.
   app.post('/api/admin/collections/:id/gift/:n/op/lookup', async (req, res) => {
     if (!requireAdmin(req, res)) return;
     const f = find(req, res, { needRemaining: false });
     if (!f) return;
     const op = (f.rec.ops || []).find((o) => o.state === 'unknown');
     if (!op) return res.status(409).json({ error: 'nothing open' });
-    if (!op.pos_tran_id) return res.json({ suggestion: { known: false, note: 'delete' } });
     const cardCode = multipass.normalizeCode((req.body || {}).code);
     if (!cardCode || !rules.codeMatches(cardCode, f.rec)) {
       return res.status(400).json({ error: 'code_mismatch' });
     }
-    let last;
+    let history;
     try {
-      last = await multipass.getLastOperation(cardCode);
+      history = await multipass.getLastTransactions(cardCode);
     } catch {
       return res.json({ suggestion: { known: false, note: 'lookup failed' } });
     }
-    if (last.found && last.posTranId === op.pos_tran_id) {
+    const list = history.transactions || [];
+    const full = list.length >= history.records;
+    if (op.kind === 'delete') {
+      const orig = list.find((t) => String(t.tranId) === String(f.rec.mltp_tx_id));
+      if (!orig)
+        return res.json({ suggestion: { known: false, note: 'not in the voucher history' } });
+      return res.json({ suggestion: { known: true, landed: !orig.isActive } });
+    }
+    const ours = list.find((t) => t.posTranId === op.pos_tran_id);
+    if (ours && ours.isActive) {
       return res.json({
-        suggestion: last.ok
-          ? {
-              known: true,
-              landed: true,
-              approved: Math.abs(Number(last.approved) || 0),
-              mltp_tx_id: last.mltpTransactionId || null,
-            }
-          : { known: true, landed: false },
+        suggestion: {
+          known: true,
+          landed: true,
+          approved: Math.abs(Number(ours.approved) || 0),
+          mltp_tx_id: ours.tranId || null,
+        },
       });
     }
-    res.json({ suggestion: { known: false, note: last.found ? 'not ours' : 'nothing found' } });
+    if (!ours && !full) return res.json({ suggestion: { known: true, landed: false } });
+    res.json({ suggestion: { known: false, note: ours ? 'cancelled since' : 'history full' } });
   });
 
   // The owner's word on the open op, after looking in Multipass: it landed (a

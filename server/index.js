@@ -4477,7 +4477,7 @@ function trackGiftJob(p) {
 }
 
 // An interrupted run's attempt in flight: ask Multipass once what became of it
-// (GetLastOperation, trusted only for our own PosTranId) so the owner's ruling
+// (GetLastTransactions, by our own PosTranId) so the owner's ruling
 // starts from a definite answer when there is one, then DROP that line's full
 // code either way. The owner rules with POST /api/admin/collections/:id/gift/resolve.
 async function settleInterrupted(cid) {
@@ -4488,23 +4488,27 @@ async function settleInterrupted(cid) {
     let suggestion = { known: false };
     if (hold && multipass.isConfigured()) {
       try {
-        const last = await multipass.getLastOperation(hold.code);
-        if (!last.found) suggestion = { known: false, note: 'nothing found' };
-        else if (last.posTranId === f.pos_tran_id && last.ok) {
+        // The voucher's history (GetLastTransactions; amounts in shekels), looked
+        // up by OUR PosTranId. Not GetLastOperation, which live did not see our own
+        // AddTransaction at all.
+        const found = giftRules.findOurs(
+          await multipass.getLastTransactions(hold.code),
+          f.pos_tran_id
+        );
+        if (found.state === 'found' && found.tx.isActive) {
           suggestion = {
             known: true,
             redeemed: true,
-            approved: Number(last.approved) || 0,
-            mltp_tx_id: last.mltpTransactionId || null,
+            approved: Number(found.tx.approved) || 0,
+            mltp_tx_id: found.tx.tranId || null,
           };
-        } else if (last.posTranId === f.pos_tran_id) {
-          suggestion = {
-            known: true,
-            redeemed: false,
-            error: String(last.error || '').slice(0, 200),
-          };
+        } else if (found.state === 'found') {
+          // Taken, then cancelled since: nothing is held on the voucher for it.
+          suggestion = { known: true, redeemed: false, note: 'cancelled since' };
+        } else if (found.state === 'absent') {
+          suggestion = { known: true, redeemed: false, note: 'not in the voucher history' };
         } else {
-          suggestion = { known: false, note: 'last operation is not ours' };
+          suggestion = { known: false, note: 'history full, ours may be older' };
         }
       } catch {
         suggestion = { known: false, note: 'lookup failed' };

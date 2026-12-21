@@ -127,6 +127,21 @@ function posTranId(orderRef, line, attempt) {
   return `${String(orderRef).slice(0, 30)}-${line}-${attempt}`;
 }
 
+// Where OUR transaction stands, from the voucher's recent history
+// (client.getLastTransactions, newest first, amounts in shekels):
+//   { state: 'found', tx }  — a row carries our PosTranId;
+//   { state: 'absent' }     — the whole recent history is in the list and ours is
+//                             not in it: it never reached Multipass;
+//   { state: 'unsure' }     — the list came back full, so an older row (ours) may
+//                             have been pushed out: not proof of absence.
+function findOurs(history, posTranIdValue) {
+  const list = (history && history.transactions) || [];
+  const tx = list.find((t) => t.posTranId === posTranIdValue);
+  if (tx) return { state: 'found', tx };
+  if (history && list.length >= history.records) return { state: 'unsure' };
+  return { state: 'absent' };
+}
+
 // Redeem one voucher for `amount` ₪ of a `total` ₪ purchase. Returns
 //   { status: 'redeemed', approved, mltpTransactionId, companyId, posTranId }
 //     (approved may be below amount: a partial approval), or
@@ -134,15 +149,19 @@ function posTranId(orderRef, line, attempt) {
 //   { status: 'unknown', posTranId }  — we could not find out; the caller treats
 //     it as NOT redeemed but must NOT retry blindly, and tells the owner.
 //
-// A timeout or transport error leaves the outcome unknown, so the last operation
-// on this voucher is read back (GetLastOperation) BEFORE anything is retried, and
-// trusted only when it carries OUR PosTranId for this attempt. "Nothing found"
-// means it never arrived, and one more attempt goes out under a NEW PosTranId.
+// A timeout or transport error leaves the outcome unknown, so the voucher's recent
+// history is read (GetLastTransactions) BEFORE anything is retried, looking for
+// OUR PosTranId:
+//   • there and active  → it went through: redeemed, at the amount it shows;
+//   • there but cancelled, or the history full without it, or the lookup failed
+//     → unknown, nothing resent;
+//   • not there         → read once more after `recheckMs` (it may still be on its
+//     way inside Multipass); still not there → never arrived, and one more attempt
+//     goes out under a NEW PosTranId.
+// NOT GetLastOperation: live, it did not see our own AddTransaction at all (code
+// 176, "nothing found"), which would have resent every timed-out redemption.
 // `persist(state)` is called before each send so a crash leaves a trace of the
 // attempt in flight.
-// A "nothing found" right after a timeout may only mean the transaction is still
-// on its way inside Multipass, so it is read back once more after `recheckMs`
-// before anything is sent again.
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function redeemOne({
   client,
@@ -155,6 +174,13 @@ async function redeemOne({
   recheckMs = 3000,
   wait = sleep,
 }) {
+  const look = async (id) => {
+    try {
+      return findOurs(await client.getLastTransactions(code), id);
+    } catch {
+      return { state: 'failed' };
+    }
+  };
   for (let attempt = 1; attempt <= 2; attempt++) {
     const id = posTranId(orderRef, line, attempt);
     persist({ pos_tran_id: id, attempt, state: 'sending' });
@@ -163,23 +189,21 @@ async function redeemOne({
       r = await client.addTransaction({ cardCode: code, posTranId: id, amount, total });
     } catch (e) {
       if (!(e && e.uncertain)) throw e;
-      let last;
-      try {
-        last = await client.getLastOperation(code);
-      } catch {
-        return { status: 'unknown', posTranId: id };
-      }
-      if (!last.found) {
+      let found = await look(id);
+      if (found.state === 'absent') {
         await wait(recheckMs);
-        try {
-          last = await client.getLastOperation(code);
-        } catch {
-          return { status: 'unknown', posTranId: id };
-        }
+        found = await look(id);
       }
-      if (last.found && last.posTranId === id) r = last;
-      else if (last.found) return { status: 'unknown', posTranId: id };
-      else continue; // never arrived, twice: try once more, under a new id
+      if (found.state === 'absent') continue; // never arrived, twice: a new id
+      if (found.state !== 'found' || !found.tx.isActive)
+        return { status: 'unknown', posTranId: id };
+      return {
+        status: 'redeemed',
+        approved: Number(found.tx.approved) || 0,
+        mltpTransactionId: found.tx.tranId || null,
+        companyId: null,
+        posTranId: id,
+      };
     }
     if (!r.ok) return { status: 'refused', error: r.error || '', posTranId: id };
     return {
@@ -442,6 +466,7 @@ module.exports = {
   defaultAmount,
   cleanAmount,
   posTranId,
+  findOurs,
   redeemOne,
   redeemAll,
   redeemedTotal,

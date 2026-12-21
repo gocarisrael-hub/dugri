@@ -349,29 +349,35 @@ function unknownPanel(c, rec, n, op, key, rerender) {
 
   let approved = null;
   let mltp = null;
-  if (op.kind !== 'delete') {
-    const code = input('מספר השובר המלא (לבדיקה במולטיפאס)', 'gift-op-code', 'numeric');
-    const look = button('לבדוק במולטיפאס', 'gift-op-lookup');
+  // Multipass's own answer, from the voucher's history (the full number again: it
+  // is looked up by card). For a credit, the row with OUR PosTranId; for a cancel,
+  // whether the original redemption still stands.
+  const isDelete = op.kind === 'delete';
+  const code = input('מספר השובר המלא (לבדיקה במולטיפאס)', 'gift-op-code', 'numeric');
+  const look = button('לבדוק במולטיפאס', 'gift-op-lookup');
+  if (!isDelete) {
     approved = input('סכום שזוכה (₪)', 'gift-op-amount', 'decimal');
     mltp = input('מספר עסקה במולטיפאס', 'gift-op-mltp', 'numeric');
-    look.onclick = async () => {
-      const r = await post('lookup', { code: code.value.replace(/[\s-]/g, '') });
-      const sug = (r.json && r.json.suggestion) || {};
-      if (!r.ok) return (msg.textContent = ERRORS[r.json.error] || 'הבדיקה נכשלה');
-      if (sug.known && sug.landed) {
+  }
+  const what2 = isDelete ? 'הביטול' : 'הזיכוי';
+  look.onclick = async () => {
+    const r = await post('lookup', { code: code.value.replace(/[\s-]/g, '') });
+    const sug = (r.json && r.json.suggestion) || {};
+    if (!r.ok) return (msg.textContent = ERRORS[r.json.error] || 'הבדיקה נכשלה');
+    if (sug.known && sug.landed) {
+      if (!isDelete) {
         approved.querySelector('input').value = String(sug.approved);
         mltp.querySelector('input').value = String(sug.mltp_tx_id || '');
-        msg.textContent = 'לפי מולטיפאס הזיכוי נקלט.';
-      } else if (sug.known) msg.textContent = 'לפי מולטיפאס הזיכוי לא נקלט.';
-      else msg.textContent = 'מולטיפאס לא נתנו תשובה ברורה. בדקו בפורטל לפי ה-PosTranId.';
-    };
-    box.append(code, look, approved, mltp);
-  } else {
-    const hint = document.createElement('div');
-    hint.className = 'muted';
-    hint.textContent = 'בדקו בפורטל של מולטיפאס אם העסקה ' + (rec.mltp_tx_id || '') + ' בוטלה.';
-    box.appendChild(hint);
-  }
+      }
+      msg.textContent = 'לפי מולטיפאס ' + what2 + ' בוצע.';
+    } else if (sug.known) msg.textContent = 'לפי מולטיפאס ' + what2 + ' לא בוצע.';
+    else
+      msg.textContent =
+        'מולטיפאס לא נתנו תשובה ברורה. בדקו בפורטל' +
+        (isDelete ? ' אם העסקה ' + (rec.mltp_tx_id || '') + ' בוטלה.' : ' לפי ה-PosTranId.');
+  };
+  box.append(code, look);
+  if (!isDelete) box.append(approved, mltp);
   const yes = button('בוצע', 'gift-op-landed');
   const no = button('לא בוצע', 'gift-op-not');
   const done = async (data) => {
