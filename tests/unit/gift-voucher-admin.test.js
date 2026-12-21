@@ -50,24 +50,41 @@ function answer(body, action) {
   if (m === 'DeleteTransaction') {
     if (mp.deleteRefuses)
       return soap(m, '<ResultId>14</ResultId><ErrorMessage>לא ניתן לבטל</ErrorMessage>');
+    for (const h of mp.history) if (String(h.id) === field(body, 'TransactionId')) h.active = false;
     return soap(
       m,
       `<ResultId>0</ResultId><MltpTransactionId>${field(body, 'TransactionId')}</MltpTransactionId>`
     );
   }
   if (m === 'AddTransaction') {
+    const id = ++mp.tx;
+    mp.history.unshift({
+      id,
+      pos: field(body, 'PosTranId'),
+      approved: Number(field(body, 'TranSum')) / 100,
+      active: true,
+    });
     return soap(
       m,
-      `<ResultId>0</ResultId><ApprovedSum>${field(body, 'TranSum')}</ApprovedSum><MltpTransactionId>${++mp.tx}</MltpTransactionId><CompanyId>1006</CompanyId>`
+      `<ResultId>0</ResultId><ApprovedSum>${field(body, 'TranSum')}</ApprovedSum><MltpTransactionId>${id}</MltpTransactionId><CompanyId>1006</CompanyId>`
     );
   }
-  if (m === 'GetLastOperation') {
-    if (!mp.lastFor)
-      return soap(m, '<ResultId>0</ResultId><OperationCode>rcGetLastOperation</OperationCode>');
+  // The voucher's history, newest first, amounts in shekels (GetLastTransactions).
+  if (m === 'GetLastTransactions') {
     return soap(
       m,
-      `<ResultId>0</ResultId><OperationCode>rcAddTransaction</OperationCode><ApprovedSum>${mp.lastFor.approved}</ApprovedSum>` +
-        `<MltpTransactionId>${mp.lastFor.id}</MltpTransactionId><PosTranId>${mp.lastFor.posTranId}</PosTranId>`
+      '<ResultId>0</ResultId><lstHistoryTranInfo>' +
+        mp.history
+          .map(
+            (h) =>
+              `<HistoryTranInfo><TranId>${h.id}</TranId><ApprovedSum>${h.approved}</ApprovedSum>` +
+              (h.active
+                ? '<DeletedDate xsi:nil="true" />'
+                : '<DeletedDate>2026-12-20T10:00:00</DeletedDate>') +
+              `<IsActive>${h.active}</IsActive><PosTranId>${h.pos || ''}</PosTranId></HistoryTranInfo>`
+          )
+          .join('') +
+        '</lstHistoryTranInfo>'
     );
   }
   throw new Error('fake: ' + m);
@@ -127,7 +144,8 @@ beforeEach(() => {
   mp.deleteRefuses = false;
   mp.hang = false;
   mp.delayMs = 0;
-  mp.lastFor = null;
+  // The original redemption, as every paidOrder() records it.
+  mp.history = [{ id: 3639770, pos: 'DG-1-abc123-1-1', approved: 79, active: true }];
 });
 
 const CODE = '101614724667';
@@ -378,28 +396,57 @@ describe('partial credit', () => {
     });
     const pos = r.body.pos_tran_id;
     expect(pos).toBeTruthy();
-    mp.lastFor = { posTranId: pos, approved: -1000, id: 777 };
+    // The credit reached Multipass (only its answer was lost): it is in the
+    // history under our PosTranId, at -10 shekels.
+    const landed = mp.history.find((h) => h.pos === pos);
+    expect(landed).toMatchObject({ approved: -10 });
     const look = await post(`/api/admin/collections/${c.id}/gift/0/op/lookup`, { code: CODE });
     expect(look.body.suggestion).toMatchObject({
       known: true,
       landed: true,
       approved: 10,
-      mltp_tx_id: '777',
+      mltp_tx_id: String(landed.id),
     });
     const done = await post(`/api/admin/collections/${c.id}/gift/0/op/resolve`, {
       landed: true,
       approved: 10,
-      mltp_tx_id: '777',
+      mltp_tx_id: String(landed.id),
     });
     expect(done.status).toBe(200);
     expect(rec(c).refunds).toEqual([
-      expect.objectContaining({ amount: 10, mltp_tx_id: '777', owner_confirmed: true }),
+      expect.objectContaining({ amount: 10, mltp_tx_id: String(landed.id), owner_confirmed: true }),
     ]);
     expect(rec(c).status).toBe('partially_refunded');
     // Free again.
     expect(
       (await post(`/api/admin/collections/${c.id}/gift/0/credit`, { code: CODE, amount: 5 })).status
     ).toBe(200);
+  });
+
+  // A lost cancel can be looked up now too: the ORIGINAL redemption's row goes
+  // inactive once the delete has landed.
+  it('an unanswered cancel: the history shows whether the redemption still stands', async () => {
+    const c = paidOrder();
+    mp.hang = true;
+    await post(`/api/admin/collections/${c.id}/gift/0/cancel`);
+    const look = await post(`/api/admin/collections/${c.id}/gift/0/op/lookup`, { code: CODE });
+    expect(look.body.suggestion).toEqual({ known: true, landed: true });
+  });
+
+  it('a credit not in a short history did not land', async () => {
+    const c = paidOrder();
+    const spy = vi
+      .spyOn(mpLib, 'refund')
+      .mockRejectedValueOnce(
+        Object.assign(new Error('multipass AddTransaction timed out'), { uncertain: true })
+      );
+    try {
+      await post(`/api/admin/collections/${c.id}/gift/0/credit`, { code: CODE, amount: 10 });
+    } finally {
+      spy.mockRestore();
+    }
+    const look = await post(`/api/admin/collections/${c.id}/gift/0/op/lookup`, { code: CODE });
+    expect(look.body.suggestion).toEqual({ known: true, landed: false });
   });
 });
 

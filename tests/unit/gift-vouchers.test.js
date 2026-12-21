@@ -132,13 +132,30 @@ function fakeClient(script) {
       if (step instanceof Error) throw step;
       return step;
     }),
-    getLastOperation: vi.fn(async () => {
-      const step = script.last.shift();
+    // Recovery reads the voucher's HISTORY (GetLastTransactions), never
+    // GetLastOperation: live, the latter did not see our own transactions.
+    getLastTransactions: vi.fn(async () => {
+      const step = (script.history || []).shift();
       if (step instanceof Error) throw step;
       return step;
     }),
+    getLastOperation: vi.fn(async () => {
+      throw new Error('recovery must not use GetLastOperation');
+    }),
   };
 }
+
+// One page of the voucher's history, newest first; amounts in SHEKELS.
+const hist = (rows, records = 10) => ({ transactions: rows, records });
+const row = (posTranId, approved, over = {}) => ({
+  tranId: '901',
+  posTranId,
+  approved,
+  isActive: true,
+  deletedDate: null,
+  ...over,
+});
+const someoneElse = row('OTHER-SHOP-7', 50, { tranId: '555' });
 
 const ok = (approved, id = '900') => ({
   ok: true,
@@ -158,7 +175,7 @@ describe('redeeming one voucher', () => {
   };
 
   it('a full approval', async () => {
-    const client = fakeClient({ add: [ok(100)], last: [] });
+    const client = fakeClient({ add: [ok(100)], history: [] });
     const r = await gv.redeemOne({ client, ...base });
     expect(r).toMatchObject({
       status: 'redeemed',
@@ -175,7 +192,7 @@ describe('redeeming one voucher', () => {
   });
 
   it('a refusal takes nothing and is not retried', async () => {
-    const client = fakeClient({ add: [{ ok: false, error: 'כרטיס לא פעיל' }], last: [] });
+    const client = fakeClient({ add: [{ ok: false, error: 'כרטיס לא פעיל' }], history: [] });
     expect(await gv.redeemOne({ client, ...base })).toMatchObject({
       status: 'refused',
       error: 'כרטיס לא פעיל',
@@ -183,71 +200,76 @@ describe('redeeming one voucher', () => {
     expect(client.addTransaction).toHaveBeenCalledTimes(1);
   });
 
-  it('a timeout that DID go through is recovered by its own PosTranId, never sent again', async () => {
+  it('a timeout that DID go through is found in the history by its own PosTranId, never sent again', async () => {
     const client = fakeClient({
       add: [uncertain()],
-      last: [
-        {
-          found: true,
-          ok: true,
-          posTranId: 'DG-1028-1-1',
-          approved: 100,
-          mltpTransactionId: '901',
-        },
-      ],
+      history: [hist([row('DG-1028-1-1', 100, { tranId: '901' }), someoneElse])],
     });
     const r = await gv.redeemOne({ client, ...base });
     expect(r).toMatchObject({ status: 'redeemed', approved: 100, mltpTransactionId: '901' });
     expect(client.addTransaction).toHaveBeenCalledTimes(1);
+    expect(client.getLastOperation).not.toHaveBeenCalled();
+  });
+
+  // The history is in shekels (ApprovedSum 1.5 for 1.50 ₪), like the rest of the
+  // rules; agorot exist only on the wire of the other calls.
+  it('the amount found is taken in shekels', async () => {
+    const client = fakeClient({ add: [uncertain()], history: [hist([row('DG-1028-1-1', 1.5)])] });
+    expect((await gv.redeemOne({ client, ...base, amount: 1.5 })).approved).toBe(1.5);
   });
 
   it('a timeout that never arrived is tried once more under a NEW PosTranId', async () => {
     const client = fakeClient({
       add: [uncertain(), ok(100, '902')],
-      last: [{ found: false }, { found: false }],
+      history: [hist([someoneElse]), hist([someoneElse])],
     });
     const r = await gv.redeemOne({ client, ...base });
     expect(r).toMatchObject({ status: 'redeemed', posTranId: 'DG-1028-1-2' });
     expect(client.sent.map((s) => s.posTranId)).toEqual(['DG-1028-1-1', 'DG-1028-1-2']);
   });
 
-  // The last operation on the CARD may be another shop's or another attempt's.
-  // found: true with a PosTranId that is not ours explains nothing.
-  it('a last operation that is not ours is not trusted, and nothing is retried', async () => {
+  // Live behaviour of GetLastOperation (2026-12-20): code 176 "nothing found" right
+  // after our own successful AddTransaction. Trusting it resent the redemption.
+  // The history shows it, so nothing is resent.
+  it('a redemption GetLastOperation cannot see is still found, and not sent twice', async () => {
     const client = fakeClient({
-      add: [uncertain()],
-      last: [
-        {
-          found: true,
-          ok: true,
-          posTranId: 'OTHER-SHOP-7',
-          approved: 100,
-          mltpTransactionId: '999',
-        },
-      ],
+      add: [uncertain(), ok(100, '999')],
+      history: [hist([row('DG-1028-1-1', 100, { tranId: '904' })])],
     });
-    expect(await gv.redeemOne({ client, ...base })).toEqual({
-      status: 'unknown',
-      posTranId: 'DG-1028-1-1',
-    });
+    client.getLastOperation.mockResolvedValue({ found: false });
+    const r = await gv.redeemOne({ client, ...base });
+    expect(r).toMatchObject({ status: 'redeemed', mltpTransactionId: '904' });
     expect(client.addTransaction).toHaveBeenCalledTimes(1);
   });
 
-  // Review #788 (7): "nothing found" right after a timeout can mean "still on its
-  // way inside Multipass". Read it back once more after a pause, before any resend.
+  it('our row found but cancelled since: unknown, nothing resent', async () => {
+    const client = fakeClient({
+      add: [uncertain()],
+      history: [
+        hist([row('DG-1028-1-1', 100, { isActive: false, deletedDate: '2026-12-20T10:00:00' })]),
+      ],
+    });
+    expect((await gv.redeemOne({ client, ...base })).status).toBe('unknown');
+    expect(client.addTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  // A full page may have pushed our (older) row out: absence is not proven.
+  it('a full history without our row is no proof: unknown, nothing resent', async () => {
+    const full = Array.from({ length: 3 }, (_, i) => row('OTHER-' + i, 10));
+    const client = fakeClient({ add: [uncertain()], history: [hist(full, 3)] });
+    expect((await gv.redeemOne({ client, ...base })).status).toBe('unknown');
+    expect(client.addTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  // Review #788 (7): "not there" right after a timeout can mean "still on its way
+  // inside Multipass". Read it back once more after a pause, before any resend.
   it('waits and looks again before resending, and finds the slow one', async () => {
     const wait = vi.fn(async () => {});
     const client = fakeClient({
       add: [uncertain()],
-      last: [
-        { found: false },
-        {
-          found: true,
-          ok: true,
-          posTranId: 'DG-1028-1-1',
-          approved: 100,
-          mltpTransactionId: '903',
-        },
+      history: [
+        hist([someoneElse]),
+        hist([row('DG-1028-1-1', 100, { tranId: '903' }), someoneElse]),
       ],
     });
     const r = await gv.redeemOne({ client, ...base, wait, recheckMs: 2500 });
@@ -257,7 +279,7 @@ describe('redeeming one voucher', () => {
   });
 
   it('a recovery lookup that fails too leaves the outcome unknown, and nothing is retried', async () => {
-    const client = fakeClient({ add: [uncertain()], last: [uncertain()] });
+    const client = fakeClient({ add: [uncertain()], history: [uncertain()] });
     expect((await gv.redeemOne({ client, ...base })).status).toBe('unknown');
     expect(client.addTransaction).toHaveBeenCalledTimes(1);
   });
@@ -265,7 +287,7 @@ describe('redeeming one voucher', () => {
   it('two timeouts that never arrived stop at two attempts', async () => {
     const client = fakeClient({
       add: [uncertain(), uncertain()],
-      last: [{ found: false }, { found: false }, { found: false }, { found: false }],
+      history: [hist([]), hist([]), hist([]), hist([])],
     });
     expect((await gv.redeemOne({ client, ...base })).status).toBe('unknown');
     expect(client.addTransaction).toHaveBeenCalledTimes(2);
@@ -275,7 +297,7 @@ describe('redeeming one voucher', () => {
     const persist = vi.fn();
     const client = fakeClient({
       add: [uncertain(), ok(100)],
-      last: [{ found: false }, { found: false }],
+      history: [hist([]), hist([])],
     });
     await gv.redeemOne({ client, ...base, persist });
     expect(persist.mock.calls.map(([s]) => s.pos_tran_id)).toEqual(['DG-1028-1-1', 'DG-1028-1-2']);
@@ -294,7 +316,7 @@ describe('redeeming every voucher on an order', () => {
   const at = () => new Date('2026-12-01T10:00:00Z');
 
   it('all approved: nothing missing, only the last four digits are kept', async () => {
-    const client = fakeClient({ add: [ok(100, '1'), ok(79, '2')], last: [] });
+    const client = fakeClient({ add: [ok(100, '1'), ok(79, '2')], history: [] });
     const r = await gv.redeemAll({ client, lines, total: 279, orderRef: 'DG-9', now: at });
     expect(r.missing).toBe(0);
     expect(r.records.map((x) => [x.last4, x.approved, x.status, x.mltp_tx_id])).toEqual([
@@ -308,7 +330,7 @@ describe('redeeming every voucher on an order', () => {
   // ResultId 0 is not "all of it": ApprovedSum is. A short first voucher stops
   // the later ones, so no more is spent before the gap is found.
   it('a partial approval reports what is missing and spends nothing after it', async () => {
-    const client = fakeClient({ add: [ok(60, '1')], last: [] });
+    const client = fakeClient({ add: [ok(60, '1')], history: [] });
     const r = await gv.redeemAll({ client, lines, total: 279, orderRef: 'DG-9', now: at });
     expect(r.missing).toBe(119);
     expect(r.records.map((x) => x.status)).toEqual(['redeemed', 'not_attempted']);
@@ -319,7 +341,7 @@ describe('redeeming every voucher on an order', () => {
   // sent, so a restart between two lines can never forget one that went through.
   it('hands each record over before the next line is sent', async () => {
     const order = [];
-    const client = fakeClient({ add: [ok(100, '1'), ok(79, '2')], last: [] });
+    const client = fakeClient({ add: [ok(100, '1'), ok(79, '2')], history: [] });
     client.addTransaction.mockImplementation(async (args) => {
       order.push('send ' + args.posTranId);
       return args.posTranId.endsWith('-1-1') ? ok(100, '1') : ok(79, '2');
@@ -340,7 +362,7 @@ describe('redeeming every voucher on an order', () => {
   });
 
   it('a refused voucher counts as missing in full', async () => {
-    const client = fakeClient({ add: [{ ok: false, error: 'אין יתרה' }], last: [] });
+    const client = fakeClient({ add: [{ ok: false, error: 'אין יתרה' }], history: [] });
     const r = await gv.redeemAll({
       client,
       lines: lines.slice(0, 1),

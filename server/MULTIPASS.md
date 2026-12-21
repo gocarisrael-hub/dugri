@@ -46,12 +46,12 @@ on both services (the PDF's examples use it against the test host too). Every ca
 takes one `tranInfo` element; the client adds the credentials, `PosId` and
 `PosDateTime` (Israel wall-clock time, no offset).
 
-| Call                | What we send                                                                                                                                | What we read                                                                      |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `GetBudget`         | `CardId 0`, `CardCode`, `PinNumber 0`                                                                                                       | `UpdatedBugdet` (sic), `CompanyId`, `ClientName`                                  |
-| `AddTransaction`    | `CardId 0`, `CardCode`, `PinNumber 0`, `PosTranId`, `TranType S`, `IsMaster N`, `MasterAmount 0`, `TranValue`, `TranSum`, `TransactionId 0` | `ApprovedSum`, `MltpTransactionId`, `UpdatedBugdet`, `CompanyId`, `ResultMessage` |
-| `DeleteTransaction` | `TransactionId` = the redemption's `MltpTransactionId`                                                                                      | `ResultId`                                                                        |
-| `GetLastOperation`  | `CardId 0`, `CardCode`, `PinNumber 0`                                                                                                       | `OperationCode`, `PosTranId`, `ApprovedSum`, `MltpTransactionId`                  |
+| Call                  | What we send                                                                                                                                | What we read                                                                                      |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `GetBudget`           | `CardId 0`, `CardCode`, `PinNumber 0`                                                                                                       | `UpdatedBugdet` (sic), `CompanyId`, `ClientName`                                                  |
+| `AddTransaction`      | `CardId 0`, `CardCode`, `PinNumber 0`, `PosTranId`, `TranType S`, `IsMaster N`, `MasterAmount 0`, `TranValue`, `TranSum`, `TransactionId 0` | `ApprovedSum`, `MltpTransactionId`, `UpdatedBugdet`, `CompanyId`, `ResultMessage`                 |
+| `DeleteTransaction`   | `TransactionId` = the redemption's `MltpTransactionId`                                                                                      | `ResultId`                                                                                        |
+| `GetLastTransactions` | `CardId 0`, `CardCode`, `PinNumber 0`, `RecordsNumToShow`                                                                                   | `HistoryTranInfo` rows: `TranId`, `PosTranId`, `ApprovedSum` (shekels), `IsActive`, `DeletedDate` |
 
 `ResultId` 0 is success; anything else is a refusal with its text in
 `ErrorMessage`. There is no table of error codes. The buyer sees a general message;
@@ -63,29 +63,51 @@ be less than asked for (a partial approval) or zero.
 What the client returns: a reply is `{ ok, resultId, error, ... }`. A call that
 throws (timeout, network, HTTP error, SOAP fault, unreadable reply) has an
 **unknown** outcome (`err.uncertain`): an `AddTransaction` may have gone through,
-so the caller asks `GetLastOperation` before trying again, and never sends the same
-`PosTranId` twice.
+so the caller reads the voucher's history (`GetLastTransactions`) for its own
+`PosTranId` before trying again, and never sends the same `PosTranId` twice.
 
 ## Amounts are agorot
 
 Everything outside `server/multipass.js` is in shekels. On the wire, `TranSum`,
 `TranValue`, `ApprovedSum` and `UpdatedBugdet` are **agorot**: the field tables say
 so (40 ₪ = `4000`), and the `AddTransaction` example sends `150` and gets a balance
-of `1156208` next to the receipt text "11562.08 שח". The `1.5` values elsewhere in
-the PDF come from `GetLastTransactions`, a different call that reports in
-shekels, which we don't use. Pinned in `tests/unit/multipass.test.js`.
+of `1156208` next to the receipt text "11562.08 שח". **Confirmed live** (staging,
+2026-12-20): a 1 ₪ `AddTransaction` was approved and the balance dropped by 1 ₪.
+Pinned in `tests/unit/multipass.test.js`.
+
+The one exception: `GetLastTransactions` reports its amounts in **shekels**
+(`ApprovedSum` 1 for that 1 ₪ charge, -1.5 for a 1.50 ₪ credit). The client
+returns them as they are, in shekels, like everything outside it.
 
 ## Recovery after a timeout
 
-`GetLastOperation` and `GetLastTransactions` are two different calls, not two
-names for one:
+After a timeout (any uncertain outcome) the voucher's recent history is read with
+`GetLastTransactions` (newest first, 10 rows), looking for OUR `PosTranId`:
 
-- `GetLastOperation` returns the last operation this POS made on this card in the
-  past 10 minutes, as the original call's reply, with `OperationCode`
-  (`rcAddTransaction` = 1, `rcDeleteTransaction` = 3; `rcGetLastOperation` = 29
-  means nothing was found) and our `PosTranId`. This is the one we use.
-- `GetLastTransactions` is a history list by `CardId` (`RecordsNumToShow`) with
-  shekel amounts. Not used.
+- **there and active** (`IsActive` true, no `DeletedDate`) → it went through:
+  redeemed, at the row's `ApprovedSum` (shekels), with `TranId` as its
+  `MltpTransactionId`;
+- **there but cancelled since** → unknown, nothing resent;
+- **not there**, with fewer rows than asked for → read once more after a short
+  pause (`GIFT_VOUCHER_RECHECK_MS`, default 3000; it may still be on its way inside
+  Multipass); still not there → it never arrived, and one more attempt goes out
+  under a new `PosTranId`;
+- **not there in a full page** (an older row may have been pushed out), or the
+  lookup itself failed or was refused → unknown, nothing resent, the owner is told.
+
+The same lookup pre-fills the owner's ruling on an interrupted run at boot, and the
+admin's "check in Multipass" for a cancel or credit whose answer was lost (a lost
+cancel: the ORIGINAL redemption's row turns inactive once the delete lands).
+
+**Not `GetLastOperation`.** The PDF offers it for exactly this, but live on the test
+service (2026-12-20, from staging) it did not see our own `AddTransaction`: right
+after a successful one, and again at 3, 10, 20, 60 and 120 seconds, it answered
+`ResultId` 176, `OperationCode` `rcGetLastOperation`, "לא נמצאו פעולות מקופה זו
+וכרטיס זה מהזמן האחרון". Read as "nothing found", recovery would have sent the
+redemption again: a double charge on every timed-out payment. `GetLastTransactions`
+(in the service's WSDL, not the PDF) showed our charge at once, with our
+`PosTranId`. `getLastOperation` stays in the client only because the PDF describes
+it; nothing uses it.
 
 ## Giving money back
 
@@ -138,9 +160,10 @@ only adds the voucher to the order as a hold.
    the order stays unpaid and what was taken stays on it. The next pay/init charges
    only the difference. The owner is alerted with each voucher's outcome; the buyer
    is mailed her pay link (the payment reminder). The card charge is not undone.
-6. **A timeout** on `AddTransaction`: `GetLastOperation` is read back and trusted
-   only when it carries our own `PosTranId`. "Nothing found" sends one more attempt
-   under a new id; anything else is left `unknown` and reported. A `PosTranId` is
+6. **A timeout** on `AddTransaction`: the voucher's history (`GetLastTransactions`)
+   is read for our own `PosTranId` (see "Recovery after a timeout"). Not there,
+   twice, sends one more attempt under a new id; anything uncertain is left
+   `unknown` and reported. A `PosTranId` is
    `<order>-<run>-<line>-<attempt>`, so no id is ever sent twice.
 7. **A restart mid-run** is not resumed. Each line's outcome is written the moment
    Multipass answers (and its hold dropped), so only the attempt in flight can be
@@ -148,7 +171,7 @@ only adds the voucher to the order as a hold.
    attempt that was. While interrupted, pay/init refuses (`gift_interrupted`) and a
    card charge that lands is kept once but redeems nothing, until the owner checks
    Multipass and rules on the attempt that was in flight. At boot that attempt is
-   looked up once (`GetLastOperation`, trusted only for our own `PosTranId`) to
+   looked up once (`GetLastTransactions`, by our own `PosTranId`) to
    pre-fill her ruling, and its full code is dropped either way.
    `GET /api/admin/collections/:id/gift/resolve` shows it;
    `POST` with `{ verdict: 'redeemed', approved, mltp_tx_id }` or
@@ -203,8 +226,9 @@ an op on the record (`rec.ops`) before calling Multipass, in the same step that
 checks no other is open; a second one meanwhile is refused (`busy`). An answer
 that never comes (or a restart mid-call) leaves the op `unknown`, and the voucher
 takes no cancel or credit until she has looked in Multipass and said whether it
-landed (`…/gift/:n/op/resolve`). For a credit she can ask Multipass first
-(`…/op/lookup` with the full number; only our own `PosTranId` counts). Without
+landed (`…/gift/:n/op/resolve`). She can ask Multipass first
+(`…/op/lookup` with the full number: the voucher's history, our own `PosTranId`
+for a credit, the original redemption's row for a cancel). Without
 this, a retry after a delete that did land is refused by Multipass, which reads
 as `needs_code`, which credits the whole amount a second time. A credit's
 remaining amount is judged when its answer is written, and a credit past what
@@ -308,24 +332,28 @@ Or, keeping Tranzila's automatic document for the card part, a second `IR` for t
 voucher part alone (one line, `payment_method` 10). Which of the two the owner
 wants, and the first real document, are hers to approve: nothing here is wired in.
 
+## Checked live (2026-12-20)
+
+From inside staging (`railway ssh`, the client in `/app/server/multipass.js`), test
+voucher `101614724667`; every test charge was given back, and the balance is back
+to 122.96:
+
+- **Access.** The test host sits behind a Cloudflare allow-list. Staging now has
+  Railway static outbound IPs, which BUYME whitelisted; the host answers 200.
+  Production needs the same (its own static IPs, whitelisted) before it can go on.
+- **Amount unit.** Agorot on the wire: a 1 ₪ `AddTransaction` was approved and the
+  balance dropped by 1 ₪.
+- **Cancel.** `DeleteTransaction` restores the balance.
+- **Refund fields.** Negative `TranValue` AND `TranSum` (the worked example, not the
+  field table's `TranValue` 0) is approved: `ApprovedSum` -1, balance +1 ₪.
+- **Inactive voucher.** `111863716278` is refused: `ResultId` 34, "כרטיס לא מאוקטב".
+- **Test vouchers.** `111863797883` and `111863802996` now have balance 0; use
+  `101614724667`.
+- **Recovery.** `GetLastOperation` is blind to our own transactions (176, above);
+  recovery reads `GetLastTransactions` instead.
+
 ## Open items
 
-Checks against the test service (spec 3.5). All **PENDING**: on 2026-11-30 the
-test host answered 403 from Cloudflare ("Attention Required") to a request from a
-developer machine, before reaching Multipass. The production host answers 200 to
-the same request. Whitelisting is being requested through BUYME.
-
-- **Access restriction.** The test host has one, at the Cloudflare level. Which IPs
-  it allows, and whether production does the same, is the open question.
-- **Railway static outbound IPs.** Railway's egress addresses change unless the
-  project enables static outbound IPs. If Multipass whitelists by IP, staging and
-  production both need them first.
-- **Amount unit, live.** Redeem 1 ₪ from a test voucher and confirm the balance
-  drops by 1 ₪, not 1 agora. Then give it back with `DeleteTransaction`.
-- **`GetLastOperation`, live.** Confirm the method exists on the `.asmx` service,
-  and the shape of its "nothing found" reply.
-- **Refund fields.** The field table says a refund sends `TranSum` negative and
-  `TranValue` `0`; the worked example sends both negative and is approved. The
-  client follows the example until the test service says otherwise.
-- **Inactive voucher.** `111863716278`: confirm it is a `ResultId` refusal and
-  record its text.
+- **Production access.** Production's own static outbound IPs, whitelisted by
+  BUYME, and its own credentials and POS ID from Multipass once they approve.
+- **Tax documents** for the voucher part: with the owner (see above).

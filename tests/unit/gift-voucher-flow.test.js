@@ -50,14 +50,18 @@ const mp = {
   sent: [],
   budgets: 0,
   tx: 1000,
-  last: {},
+  // Each card's history, newest first, as GetLastTransactions serves it (shekels).
+  history: {},
   hangNext: false,
   budgetDelays: [],
 };
+function addHistory(code, row) {
+  mp.history[code] = [row, ...(mp.history[code] || [])];
+}
 function mpReset() {
   mp.cards = {};
   mp.sent = [];
-  mp.last = {};
+  mp.history = {};
   mp.hangNext = false;
   mp.budgets = 0;
   mp.budgetDelays = [];
@@ -97,16 +101,31 @@ function mpAnswer(body, action) {
     card.balance -= approved;
     const id = ++mp.tx;
     const reply = `<ResultId>0</ResultId><ApprovedSum>${approved}</ApprovedSum><MltpTransactionId>${id}</MltpTransactionId><CompanyId>1006</CompanyId><UpdatedBugdet>${card.balance}</UpdatedBugdet><ErrorMessage /><OperationCode>rcAddTransaction</OperationCode><PosTranId>${field(body, 'PosTranId')}</PosTranId>`;
-    mp.last[code] = reply;
+    addHistory(code, { id, pos: field(body, 'PosTranId'), approved: approved / 100 });
     return soap(method, reply);
   }
+  // As the test service behaves live (2026-12-20): blind to our own transactions.
   if (method === 'GetLastOperation') {
-    if (!mp.last[code])
-      return soap(
-        method,
-        '<ResultId>0</ResultId><OperationCode>rcGetLastOperation</OperationCode>'
-      );
-    return soap(method, mp.last[code]);
+    return soap(
+      method,
+      '<ResultId>176</ResultId><OperationCode>rcGetLastOperation</OperationCode><ErrorMessage>לא נמצאו פעולות</ErrorMessage>'
+    );
+  }
+  if (method === 'GetLastTransactions') {
+    const n = Number(field(body, 'RecordsNumToShow')) || 10;
+    const rows = (mp.history[code] || []).slice(0, n);
+    return soap(
+      method,
+      '<ResultId>0</ResultId><lstHistoryTranInfo>' +
+        rows
+          .map(
+            (r) =>
+              `<HistoryTranInfo><TranId>${r.id}</TranId><ApprovedSum>${r.approved}</ApprovedSum>` +
+              `<DeletedDate xsi:nil="true" /><IsActive>true</IsActive><PosTranId>${r.pos}</PosTranId></HistoryTranInfo>`
+          )
+          .join('') +
+        '</lstHistoryTranInfo>'
+    );
   }
   throw new Error('fake multipass: ' + method);
 }
@@ -169,7 +188,7 @@ beforeAll(async () => {
         if (mp.hangNext && body.includes('<AddTransaction')) {
           mp.hangNext = false;
           // The request reaches Multipass and is processed, but the answer never
-          // comes back: the case GetLastOperation exists for.
+          // comes back: the case the history lookup exists for.
           mpAnswer(body, opts.headers.SOAPAction);
           return new Promise((_, reject) =>
             opts.signal.addEventListener('abort', () =>
@@ -476,7 +495,7 @@ describe('vouchers beside a card payment', () => {
 });
 
 describe('a redemption whose answer never came back', () => {
-  it('is found by GetLastOperation under our own PosTranId and never sent twice', async () => {
+  it('is found in the voucher history under our own PosTranId and never sent twice', async () => {
     const c = db.createCollection('תם הזמן');
     const code = card(500);
     await gift(c, 'add', { code, amount: 500 });
@@ -582,9 +601,7 @@ describe('review #788: ruling on the attempt in flight', () => {
     });
     if (committed) {
       mp.cards[code].balance -= PDF * 100;
-      mp.last[code] =
-        `<ResultId>0</ResultId><ApprovedSum>${PDF * 100}</ApprovedSum><MltpTransactionId>4242</MltpTransactionId>` +
-        `<CompanyId>1006</CompanyId><OperationCode>rcAddTransaction</OperationCode><PosTranId>${pos}</PosTranId>`;
+      addHistory(code, { id: 4242, pos, approved: PDF });
     }
     db.interruptGiftSettles();
     // The boot step (absent before this fix, which is the point of the test).

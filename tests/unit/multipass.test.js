@@ -341,6 +341,103 @@ describe('getLastOperation (timeout recovery)', () => {
   });
 });
 
+// The voucher's history: how recovery finds our own transaction. Shapes as the test
+// service answered from staging on 2026-12-20 (and the PDF's appendix example).
+describe('getLastTransactions (recovery)', () => {
+  const history = (rows, resultId = 0) =>
+    envelope(
+      '<GetLastTransactionsResponse xmlns="https://wsSec1.mltp.co.il/GenericTransactionsService.asmx"><GetLastTransactionsResult>' +
+        `<ResultId>${resultId}</ResultId><ResultMessage />` +
+        (rows == null ? '' : '<lstHistoryTranInfo>' + rows.join('') + '</lstHistoryTranInfo>') +
+        '</GetLastTransactionsResult></GetLastTransactionsResponse>'
+    );
+  const tx = ({ id, pos, approved, active = true, deleted = null, type = 'עסקה' }) =>
+    '<HistoryTranInfo>' +
+    `<TranId>${id}</TranId><EmpId>10161472</EmpId><LoadActualSum>0</LoadActualSum>` +
+    `<ApprovedSum>${approved}</ApprovedSum><Discount>0</Discount><GrossSum>${approved}</GrossSum>` +
+    `<TranPrice>${approved}</TranPrice><Budget>122.96</Budget><ActivityDate>2026-12-20T10:06:47.737</ActivityDate>` +
+    (deleted ? `<DeletedDate>${deleted}</DeletedDate>` : '<DeletedDate xsi:nil="true" />') +
+    `<IsActive>${active}</IsActive><SupplierName>ספק בדיקות ממשקים</SupplierName>` +
+    `<OperationType>${type}</OperationType><PosTranId>${pos}</PosTranId>` +
+    '</HistoryTranInfo>';
+
+  it('asks by card code for N rows, and reads each row in SHEKELS', async () => {
+    reply(
+      history([
+        tx({ id: 3639873, pos: 'DG-1-abc-1-2', approved: -1.5 }),
+        tx({
+          id: 3639770,
+          pos: 'DG-1-abc-1-1',
+          approved: 1,
+          active: false,
+          deleted: '2026-12-20T10:30:00',
+          type: 'עסקה + ביטול עסקה',
+        }),
+      ])
+    );
+    const r = await mp.getLastTransactions(CARD, { records: 3 });
+    expect(calls[0].opts.headers.SOAPAction).toBe(`"${mp.NS}/GetLastTransactions"`);
+    for (const [k, v] of Object.entries({
+      CardId: '0',
+      CardCode: CARD,
+      PinNumber: '0',
+      RecordsNumToShow: '3',
+    })) {
+      expect(sentField(0, k), k).toBe(v);
+    }
+    expect(r.records).toBe(3);
+    expect(r.transactions).toEqual([
+      expect.objectContaining({
+        tranId: '3639873',
+        posTranId: 'DG-1-abc-1-2',
+        approved: -1.5,
+        isActive: true,
+        deletedDate: null,
+      }),
+      expect.objectContaining({
+        tranId: '3639770',
+        posTranId: 'DG-1-abc-1-1',
+        approved: 1,
+        isActive: false,
+        deletedDate: '2026-12-20T10:30:00',
+        operationType: 'עסקה + ביטול עסקה',
+        budget: 122.96,
+      }),
+    ]);
+  });
+
+  it('defaults to ten rows', async () => {
+    reply(history([]));
+    expect((await mp.getLastTransactions(CARD)).records).toBe(10);
+    expect(sentField(0, 'RecordsNumToShow')).toBe('10');
+  });
+
+  it('an empty history is an empty list', async () => {
+    reply(history(null));
+    expect((await mp.getLastTransactions(CARD)).transactions).toEqual([]);
+  });
+
+  it('a refused lookup throws as uncertain: it says nothing about our call', async () => {
+    reply(history(null, 7));
+    await expect(mp.getLastTransactions(CARD)).rejects.toMatchObject({ uncertain: true });
+  });
+});
+
+// What the test service really answered right after our own successful
+// AddTransaction (2026-12-20): GetLastOperation is blind to it. Pinned so nobody
+// puts it back on the recovery path believing the PDF.
+describe('getLastOperation, as it behaves live', () => {
+  it('answers 176 / rcGetLastOperation "nothing found" — which is why recovery does not use it', async () => {
+    reply(
+      envelope(
+        '<GetLastOperationResponse><GetLastOperationResult><ResultId>176</ResultId><OperationCode>rcGetLastOperation</OperationCode>' +
+          '<ErrorMessage>לא נמצאו פעולות מקופה זו וכרטיס זה מהזמן האחרון</ErrorMessage></GetLastOperationResult></GetLastOperationResponse>'
+      )
+    );
+    expect(await mp.getLastOperation(CARD)).toEqual({ found: false });
+  });
+});
+
 describe('an unknown outcome throws, and never leaks a secret', () => {
   const secrets = [ENV.MULTIPASS_PASSWORD, ENV.MULTIPASS_USER, CARD];
   async function thrown(p) {

@@ -308,8 +308,15 @@ async function deleteTransaction(mltpTransactionId, opts) {
   return common(r);
 }
 
-// The last operation this POS made on this voucher in the past 10 minutes — how a
-// timed-out AddTransaction is found out. { found: false } when there is none
+// NOT FOR RECOVERY. Live on the test service (2026-12-20, from staging) it did not
+// see our own AddTransaction at all: right after a successful one, and again up to
+// two minutes later, it answered ResultId 176, OperationCode rcGetLastOperation,
+// "לא נמצאו פעולות מקופה זו וכרטיס זה מהזמן האחרון". Read as "nothing found", that
+// sends the redemption AGAIN. Recovery uses getLastTransactions below. Kept only
+// because the PDF describes it.
+//
+// The last operation this POS made on this voucher in the past 10 minutes.
+// { found: false } when there is none
 // (OperationCode rcGetLastOperation). A refused original comes back as that same
 // refusal: { found: true, ok: false }. A refused LOOKUP (no OperationCode) throws,
 // like any other unknown outcome. The caller must still match `posTranId` to its
@@ -344,8 +351,65 @@ async function getLastOperation(cardCode, opts) {
   };
 }
 
+// THE VOUCHER'S RECENT HISTORY, newest first — how a timed-out AddTransaction (or
+// an owner's credit) is found out. In the service's WSDL, not in the PDF; checked
+// live from staging on 2026-12-20: it showed our charge at once, with OUR PosTranId.
+//
+// Each row: { tranId (= MltpTransactionId), posTranId, approved, gross, budget,
+// activityDate, deletedDate, isActive, operationType }. Amounts here are SHEKELS
+// (ApprovedSum 1 for a 1 ₪ charge, -1.5 for a credit), unlike every other call,
+// which is in agorot. A cancelled (deleted) transaction stays in the list with
+// IsActive false and a DeletedDate.
+//
+// Returns { transactions, records } where `records` is how many were asked for:
+// a full list may have pushed an older row out. A refused lookup THROWS (an
+// uncertain outcome): it says nothing about whether our call landed.
+const HISTORY_RECORDS = 10;
+async function getLastTransactions(cardCode, opts = {}) {
+  const records =
+    Number.isInteger(opts.records) && opts.records > 0 ? opts.records : HISTORY_RECORDS;
+  const r = await call(
+    'GetLastTransactions',
+    [
+      ['CardId', 0],
+      ['CardCode', cardCode],
+      ['PinNumber', 0],
+      ['RecordsNumToShow', records],
+    ],
+    opts
+  );
+  if (r.resultId !== 0) {
+    throw new MultipassError('multipass GetLastTransactions refused (' + r.resultId + ')');
+  }
+  const transactions = [];
+  const re = /<(?:[\w-]+:)?HistoryTranInfo(?:\s[^>]*)?>([\s\S]*?)<\/(?:[\w-]+:)?HistoryTranInfo>/g;
+  let m;
+  while ((m = re.exec(r.raw))) {
+    const x = m[1];
+    const nis = (tag) => {
+      const v = readTag(x, tag);
+      const n = v == null || v === '' ? NaN : Number(v);
+      return Number.isFinite(n) ? Math.round(n * 100) / 100 : null;
+    };
+    const deleted = readTag(x, 'DeletedDate');
+    transactions.push({
+      tranId: readTag(x, 'TranId') || null,
+      posTranId: readTag(x, 'PosTranId') || null,
+      approved: nis('ApprovedSum'),
+      gross: nis('GrossSum'),
+      budget: nis('Budget'),
+      activityDate: readTag(x, 'ActivityDate') || null,
+      deletedDate: deleted ? deleted : null,
+      isActive: String(readTag(x, 'IsActive')).toLowerCase() === 'true',
+      operationType: readTag(x, 'OperationType') || null,
+    });
+  }
+  return { transactions, records };
+}
+
 module.exports = {
   NS,
+  HISTORY_RECORDS,
   AGOROT_PER_NIS,
   OP_ADD_TRANSACTION,
   isConfigured,
@@ -361,5 +425,6 @@ module.exports = {
   refund,
   deleteTransaction,
   getLastOperation,
+  getLastTransactions,
   MultipassError,
 };
