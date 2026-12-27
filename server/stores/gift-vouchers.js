@@ -167,8 +167,20 @@ function giftVouchersBlock({ _db, saveDb, uid, nowIso, now = () => Date.now() })
       return true;
     },
 
-    // The owner's word on an unknown op, after looking in Multipass.
-    resolveGiftOp(cid, n, { landed, approved, mltpTxId, rules }) {
+    // Whether BUYME's reviewer may see this order (server/review-access.js). Only
+    // `true` opens it; the field is removed, not set false, when it is closed.
+    setGiftReview(cid, on) {
+      const c = _db.collections.find((x) => x.id === cid);
+      if (!c) return false;
+      if (on) c.gift_review = true;
+      else delete c.gift_review;
+      saveDb();
+      return true;
+    },
+
+    // The owner's word on an unknown op, after looking in Multipass. `by` is the
+    // admin role that gave it (the owner, or BUYME's reviewer on a marked order).
+    resolveGiftOp(cid, n, { landed, approved, mltpTxId, rules, by = null }) {
       const rec = recordAt(cid, n);
       const op = rec && (rec.ops || []).find((o) => o.state === 'unknown');
       if (!op) return { error: 'nothing open' };
@@ -191,6 +203,7 @@ function giftVouchersBlock({ _db, saveDb, uid, nowIso, now = () => Date.now() })
       op.state = 'resolved';
       op.landed = !!landed;
       op.resolved_at = at;
+      if (by) op.resolved_by = by;
       saveDb();
       return { ok: true };
     },
@@ -278,7 +291,7 @@ function giftVouchersBlock({ _db, saveDb, uid, nowIso, now = () => Date.now() })
     // transaction id) or `not_redeemed`. The ruling is recorded on the order like
     // any redemption, the line's hold is dropped either way, and the order can
     // take payments again. Without an attempt in flight no ruling is needed.
-    resolveGiftInterruption(cid, { verdict, approved, mltpTxId } = {}) {
+    resolveGiftInterruption(cid, { verdict, approved, mltpTxId, by = null } = {}) {
       const c = _db.collections.find((x) => x.id === cid);
       const gs = c && c.order && c.order.gift_settle;
       if (!gs || gs.state !== 'interrupted') return { error: 'nothing interrupted' };
@@ -318,6 +331,7 @@ function giftVouchersBlock({ _db, saveDb, uid, nowIso, now = () => Date.now() })
       }
       gs.state = 'resolved';
       gs.resolved_at = nowIso();
+      if (by) gs.resolved_by = by;
       gs.resolved_inflight = f || null;
       gs.inflight = null;
       saveDb();

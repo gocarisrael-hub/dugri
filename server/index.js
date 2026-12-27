@@ -75,6 +75,7 @@ const deliveryLinkRoutes = require('./routes/delivery-link');
 // Agent A: partner voucher pools — the admin routes and the pure rules.
 const vouchersRoutes = require('./routes/vouchers');
 const giftVoucherRoutes = require('./routes/gift-vouchers');
+const reviewAccess = require('./review-access');
 const giftRules = require('./gift-vouchers');
 const multipass = require('./multipass');
 const turnstile = require('./turnstile');
@@ -1312,6 +1313,16 @@ const ADMIN_KEY =
 // looking like a restriction. Better to have no staff key than a fake one.
 const STAFF_KEY =
   process.env.STAFF_KEY && process.env.STAFF_KEY !== ADMIN_KEY ? process.env.STAFF_KEY : null;
+// A THIRD key, for BUYME's reviewer (Agent A, server/review-access.js): the
+// voucher section of the orders the owner marked for review, and nothing else.
+// Unset (the default) means the role does not exist. Refused when it equals
+// either other key, for the same reason as STAFF_KEY.
+const GIFT_REVIEW_KEY =
+  process.env.GIFT_REVIEW_KEY &&
+  process.env.GIFT_REVIEW_KEY !== ADMIN_KEY &&
+  process.env.GIFT_REVIEW_KEY !== STAFF_KEY
+    ? process.env.GIFT_REVIEW_KEY
+    : null;
 
 // Agent D: the notification hooks, the WhatsApp bot machinery and the reminder
 // schedulers, in server/platform-hooks.js (slice 1b). Everything below calls the
@@ -1373,11 +1384,12 @@ function keyMatches(provided, expected) {
 function adminKeyOk(provided) {
   return keyMatches(provided, ADMIN_KEY);
 }
-// 'owner' | 'staff' | null. The owner's key is checked first, so a STAFF_KEY
-// that somehow equals it could never downgrade the owner.
+// 'owner' | 'staff' | 'reviewer' | null. The owner's key is checked first, so a
+// STAFF_KEY that somehow equals it could never downgrade the owner.
 function adminRole(provided) {
   if (adminKeyOk(provided)) return 'owner';
   if (keyMatches(provided, STAFF_KEY)) return 'staff';
+  if (keyMatches(provided, GIFT_REVIEW_KEY)) return 'reviewer';
   return null;
 }
 
@@ -1461,6 +1473,22 @@ function requireAdmin(req, res) {
     res.status(403).json({ error: 'forbidden', reason: 'staff' });
     return false;
   }
+  if (role === 'reviewer') {
+    // BUYME's reviewer: an allowlist of method + path, and only orders the owner
+    // marked (server/review-access.js). An unmarked order is a 404, the same
+    // answer as an order that does not exist.
+    const scope = reviewAccess.reviewerScope(req.method, req.path, (id) =>
+      reviewAccess.isMarkedCollection(db.getCollection(id))
+    );
+    if (scope === 'not_found') {
+      res.status(404).json({ error: 'not found' });
+      return false;
+    }
+    if (scope !== 'ok') {
+      res.status(403).json({ error: 'forbidden', reason: 'reviewer' });
+      return false;
+    }
+  }
   req.adminRole = role;
   return true;
 }
@@ -1539,6 +1567,16 @@ app.get('/api/admin/collections', (req, res) => {
   // `unsubscribed` rides along per row: a buyer who has stopped her mail gets no
   // receipt, no "ready" and no reminder, and the owner needs to see WHY rather
   // than discover that email is "broken" for one customer.
+  // BUYME's reviewer: only the orders marked for her, and of those only the
+  // payment and the vouchers (server/review-access.js).
+  if (req.adminRole === 'reviewer') {
+    return res.json({
+      collections: db
+        .listAllCollections()
+        .filter(reviewAccess.isMarkedCollection)
+        .map((c) => reviewAccess.collectionForReviewer(c, { ref: db.orderRef(c) })),
+    });
+  }
   // The staff key gets no coupon, friend code or partner voucher: each is a
   // bearer code, and a voucher left in an abandoned card window is still unused
   // (voucherRules.collectionForStaff).
@@ -1606,6 +1644,12 @@ app.patch('/api/admin/collections/:id', (req, res) => {
   if (!requireAdmin(req, res)) return;
   const b = req.body || {};
   if (!db.getCollection(req.params.id)) return res.status(404).json({ error: 'not found' });
+  // Opening an order to BUYME's reviewer is the owner's call alone: the staff key
+  // reaches this route, and must not be able to widen another key's scope.
+  const hasReview = Object.prototype.hasOwnProperty.call(b, 'gift_review');
+  if (hasReview && req.adminRole !== 'owner') {
+    return res.status(403).json({ error: 'forbidden', reason: req.adminRole });
+  }
   // A seed-pool override must name a pool that REALLY EXISTS. Rejected here
   // rather than at generate time: a typo that only surfaces when the owner
   // presses "produce" — silently falling back to generic filler — is a deck of
@@ -1643,6 +1687,16 @@ app.patch('/api/admin/collections/:id', (req, res) => {
     if (r && r.error) {
       return res.status(r.error === 'not found' ? 404 : 400).json({ error: r.error });
     }
+  }
+  if (hasReview) {
+    db.setGiftReview(req.params.id, b.gift_review === true);
+    console.log(
+      '[gift-voucher] ' +
+        db.orderRef(db.getCollection(req.params.id)) +
+        ': ' +
+        (b.gift_review === true ? 'opened to' : 'closed to') +
+        ' the BUYME reviewer'
+    );
   }
   const c = db.adminUpdateCollection(req.params.id, b);
   if (!c) return res.status(404).json({ error: 'not found' });

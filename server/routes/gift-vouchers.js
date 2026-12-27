@@ -257,8 +257,17 @@ function registerGiftResolve(app, { requireAdmin, db }) {
       verdict: b.verdict,
       approved: b.approved,
       mltpTxId: b.mltp_tx_id,
+      by: req.adminRole || null,
     });
     if (out.error) return res.status(out.error === 'nothing interrupted' ? 409 : 400).json(out);
+    console.log(
+      '[gift-voucher] ' +
+        db.orderRef(db.getCollection(req.params.id)) +
+        ': interrupted redemption ruled ' +
+        (b.verdict || '-') +
+        ' by ' +
+        (req.adminRole || 'owner')
+    );
     res.json({ ok: true, gift_settle: db.getCollection(req.params.id).order.gift_settle });
   });
 }
@@ -271,7 +280,10 @@ function registerGiftResolve(app, { requireAdmin, db }) {
 //   POST /api/admin/collections/:id/gift/:n/op/resolve    { landed, mltp_tx_id? } → { record }
 //   GET  /api/admin/gift-vouchers/report?month=YYYY-MM[&format=csv]
 //
-// Owner key only: the staff key cannot reach these (STAFF_DENIED in index.js).
+// Owner key, and BUYME's reviewer on an order the owner marked for review
+// (server/review-access.js). The staff key cannot reach these (STAFF_DENIED in
+// index.js). Every op records the role that ran it (op.by, op.resolved_by), and
+// every log line names it, so the owner can see what the reviewer did.
 //
 // CANCEL gives the whole amount back with DeleteTransaction, which needs only
 // Multipass's transaction id. If Multipass REFUSES it (a cancel is no longer
@@ -294,6 +306,22 @@ function registerGiftVoucherAdmin(
   app,
   { requireAdmin, db, multipass, rules, crypto, israelMonth }
 ) {
+  const roleOf = (req) => req.adminRole || 'owner';
+  // One line per voucher op, with the role, before anything is sent.
+  const audit = (req, f, what) =>
+    console.log(
+      '[gift-voucher] ' +
+        db.orderRef(f.c) +
+        ': ' +
+        what +
+        ' on voucher ' +
+        (f.n + 1) +
+        ' (•••• ' +
+        f.rec.last4 +
+        ') by ' +
+        roleOf(req)
+    );
+
   function find(req, res, { needRemaining = true } = {}) {
     const c = db.getCollection(req.params.id);
     const n = Number(req.params.n);
@@ -338,7 +366,7 @@ function registerGiftVoucherAdmin(
   }
 
   // A negative AddTransaction of `amount` ₪ onto this voucher, recorded.
-  async function credit(res, f, code, amount, { cancelling = false } = {}) {
+  async function credit(req, res, f, code, amount, { cancelling = false } = {}) {
     const { c, n, rec } = f;
     const cardCode = multipass.normalizeCode(code);
     if (!cardCode || !rules.codeMatches(cardCode, rec)) {
@@ -352,6 +380,7 @@ function registerGiftVoucherAdmin(
       kind: cancelling ? 'cancel_credit' : 'credit',
       pos_tran_id: posTranId,
       amount: amt,
+      by: roleOf(req),
     });
     if (!op) return;
     let r;
@@ -363,7 +392,14 @@ function registerGiftVoucherAdmin(
         db.closeGiftOp(c.id, n, op.id);
         return res.status(400).json({ error: 'invalid', message: String((e && e.message) || e) });
       }
-      console.error('[gift-voucher] ' + db.orderRef(c) + ': credit outcome unknown: ' + e.message);
+      console.error(
+        '[gift-voucher] ' +
+          db.orderRef(c) +
+          ': credit outcome unknown (by ' +
+          roleOf(req) +
+          '): ' +
+          e.message
+      );
       db.leaveGiftOpUnknown(c.id, n, op.id);
       return res
         .status(502)
@@ -373,11 +409,29 @@ function registerGiftVoucherAdmin(
       db.closeGiftOp(c.id, n, op.id);
       const text = rules.textFor(r);
       console.warn(
-        '[gift-voucher] ' + db.orderRef(c) + ': credit refused: ResultId ' + r.resultId + ' ' + text
+        '[gift-voucher] ' +
+          db.orderRef(c) +
+          ': credit refused (by ' +
+          roleOf(req) +
+          '): ResultId ' +
+          r.resultId +
+          ' ' +
+          text
       );
       return res.status(400).json({ error: 'refused', message: text });
     }
     const back = Math.abs(Number(r.approved) || 0);
+    console.log(
+      '[gift-voucher] ' +
+        db.orderRef(c) +
+        ': credited ' +
+        back +
+        ' of ' +
+        amt +
+        ' ₪ (by ' +
+        roleOf(req) +
+        ')'
+    );
     db.closeGiftOp(c.id, n, op.id, (x) =>
       rules.applyRefund(x, {
         amount: back,
@@ -400,8 +454,9 @@ function registerGiftVoucherAdmin(
     const f = find(req, res);
     if (!f) return;
     const b = req.body || {};
+    audit(req, f, b.code ? 'cancel (as a credit)' : 'cancel');
     // With the number typed in: the full credit for what is left.
-    if (b.code) return credit(res, f, b.code, null, { cancelling: true });
+    if (b.code) return credit(req, res, f, b.code, null, { cancelling: true });
     // A credit already went back on this one, so deleting the original would
     // return that part twice: only a credit for the rest is right.
     if ((f.rec.refunds || []).length) {
@@ -411,7 +466,7 @@ function registerGiftVoucherAdmin(
         recheck: ruledNotLanded(f.rec),
       });
     }
-    const op = open(res, f, { kind: 'delete', amount: rules.remainingOf(f.rec) });
+    const op = open(res, f, { kind: 'delete', amount: rules.remainingOf(f.rec), by: roleOf(req) });
     if (!op) return;
     let r;
     try {
@@ -422,7 +477,12 @@ function registerGiftVoucherAdmin(
         return res.status(400).json({ error: 'invalid', message: String((e && e.message) || e) });
       }
       console.error(
-        '[gift-voucher] ' + db.orderRef(f.c) + ': cancel outcome unknown: ' + e.message
+        '[gift-voucher] ' +
+          db.orderRef(f.c) +
+          ': cancel outcome unknown (by ' +
+          roleOf(req) +
+          '): ' +
+          e.message
       );
       db.leaveGiftOpUnknown(f.c.id, f.n, op.id);
       return res.status(502).json({ error: 'unknown', record: recordOf(f.c, f.n) });
@@ -433,7 +493,9 @@ function registerGiftVoucherAdmin(
       console.warn(
         '[gift-voucher] ' +
           db.orderRef(f.c) +
-          ': cancel refused: ResultId ' +
+          ': cancel refused (by ' +
+          roleOf(req) +
+          '): ResultId ' +
           r.resultId +
           ' ' +
           text
@@ -446,6 +508,7 @@ function registerGiftVoucherAdmin(
       });
     }
     db.closeGiftOp(f.c.id, f.n, op.id, (x) => rules.applyDelete(x, new Date().toISOString()));
+    console.log('[gift-voucher] ' + db.orderRef(f.c) + ': cancelled (by ' + roleOf(req) + ')');
     res.json({ record: recordOf(f.c, f.n) });
   });
 
@@ -454,7 +517,8 @@ function registerGiftVoucherAdmin(
     const f = find(req, res);
     if (!f) return;
     const b = req.body || {};
-    return credit(res, f, b.code, b.amount);
+    audit(req, f, 'credit');
+    return credit(req, res, f, b.code, b.amount);
   });
 
   // The open op's outcome, from the voucher's recent history (GetLastTransactions,
@@ -474,6 +538,7 @@ function registerGiftVoucherAdmin(
     if (!f) return;
     const op = (f.rec.ops || []).find((o) => o.state === 'unknown');
     if (!op) return res.status(409).json({ error: 'nothing open' });
+    audit(req, f, 'lookup');
     const cardCode = multipass.normalizeCode((req.body || {}).code);
     if (!cardCode || !rules.codeMatches(cardCode, f.rec)) {
       return res.status(400).json({ error: 'code_mismatch' });
@@ -519,8 +584,10 @@ function registerGiftVoucherAdmin(
       approved: b.approved,
       mltpTxId: b.mltp_tx_id,
       rules,
+      by: roleOf(req),
     });
     if (out.error) return res.status(out.error === 'nothing open' ? 409 : 400).json(out);
+    audit(req, f, 'unknown op ruled ' + (b.landed === true ? 'landed' : 'not landed'));
     res.json({ record: recordOf(f.c, f.n) });
   });
 
