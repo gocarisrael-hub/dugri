@@ -856,6 +856,14 @@ const REGISTRY = {
       max: 120,
       default: 'יותר מדי ניסיונות, נסו שוב בעוד כמה דקות',
     },
+    // The captcha (Cloudflare Turnstile) on every voucher check was missing,
+    // failed, or could not be verified.
+    error_captcha: {
+      kind: 'text',
+      tokens: [],
+      max: 160,
+      default: 'לא הצלחנו לוודא שאתם לא רובוט. חכו רגע ונסו שוב',
+    },
     balance_note: {
       kind: 'text',
       tokens: ['balance'],
@@ -874,6 +882,13 @@ const REGISTRY = {
       max: 240,
       default:
         'לא כל הסכום ירד מהשובר. מה שכן ירד נשמר להזמנה, ונשאר לשלם את ההפרש באשראי או בשובר נוסף',
+    },
+    // A partial approval Multipass gave no words for: shown before `short`.
+    partial: {
+      kind: 'text',
+      tokens: ['approved', 'requested'],
+      max: 160,
+      default: 'מהשובר אושרו {approved} ₪ מתוך {requested} ₪',
     },
   },
   // --- SMS, sent from the owner's own phone -----------------------------------

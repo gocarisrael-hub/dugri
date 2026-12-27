@@ -49,7 +49,7 @@ function answer(body, action) {
   });
   if (m === 'DeleteTransaction') {
     if (mp.deleteRefuses)
-      return soap(m, '<ResultId>14</ResultId><ErrorMessage>לא ניתן לבטל</ErrorMessage>');
+      return soap(m, '<ResultId>14</ResultId><ErrorMessage>לא ניתן לבטל &lt;br&gt;</ErrorMessage>');
     for (const h of mp.history) if (String(h.id) === field(body, 'TransactionId')) h.active = false;
     return soap(
       m,
@@ -57,6 +57,8 @@ function answer(body, action) {
     );
   }
   if (m === 'AddTransaction') {
+    if (mp.addRefuses)
+      return soap(m, `<ResultId>12</ResultId><ErrorMessage>${mp.addRefuses}</ErrorMessage>`);
     const id = ++mp.tx;
     mp.history.unshift({
       id,
@@ -66,7 +68,8 @@ function answer(body, action) {
     });
     return soap(
       m,
-      `<ResultId>0</ResultId><ApprovedSum>${field(body, 'TranSum')}</ApprovedSum><MltpTransactionId>${id}</MltpTransactionId><CompanyId>1006</CompanyId>`
+      `<ResultId>0</ResultId><ApprovedSum>${mp.approveAgorot == null ? field(body, 'TranSum') : mp.approveAgorot}</ApprovedSum><MltpTransactionId>${id}</MltpTransactionId><CompanyId>1006</CompanyId>` +
+        (mp.resultMessage ? `<ResultMessage>${mp.resultMessage}</ResultMessage>` : '')
     );
   }
   // The voucher's history, newest first, amounts in shekels (GetLastTransactions).
@@ -142,6 +145,9 @@ afterAll(() => {
 beforeEach(() => {
   mp.calls = [];
   mp.deleteRefuses = false;
+  mp.addRefuses = null;
+  mp.approveAgorot = null;
+  mp.resultMessage = null;
   mp.hang = false;
   mp.delayMs = 0;
   // The original redemption, as every paidOrder() records it.
@@ -335,6 +341,64 @@ describe('review #789: one operation at a time', () => {
     expect(
       (await post(`/api/admin/collections/${c.id}/gift/0/credit`, { code: CODE, amount: 5 })).status
     ).toBe(200);
+  });
+});
+
+describe("Multipass's own words in the dialog", () => {
+  it('a refused cancel carries the text, cleaned', async () => {
+    const c = paidOrder();
+    mp.deleteRefuses = true;
+    const r = await post(`/api/admin/collections/${c.id}/gift/0/cancel`);
+    expect(r.body).toMatchObject({ error: 'needs_code', message: 'לא ניתן לבטל' });
+  });
+
+  it('a refused credit carries the text, cleaned, and never the voucher number', async () => {
+    const c = paidOrder();
+    mp.addRefuses = 'כרטיס ' + CODE + ' לא מאוקטב &lt;br&gt;';
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const r = await post(`/api/admin/collections/${c.id}/gift/0/credit`, {
+        code: CODE,
+        amount: 10,
+      });
+      expect(r).toEqual({
+        status: 400,
+        body: { error: 'refused', message: 'כרטיס •••• לא מאוקטב' },
+      });
+      expect(warn.mock.calls.flat().join()).toContain('ResultId 12');
+      expect(warn.mock.calls.flat().join()).not.toContain(CODE);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('a credit Multipass approves only in part says how much of how much', async () => {
+    const c = paidOrder();
+    mp.approveAgorot = -1000;
+    mp.resultMessage = 'אושר חלקית&lt;br&gt;';
+    const r = await post(`/api/admin/collections/${c.id}/gift/0/credit`, {
+      code: CODE,
+      amount: 30,
+    });
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({
+      approved: 10,
+      requested: 30,
+      partial: true,
+      message: 'אושר חלקית',
+    });
+    // What went back is what Multipass approved, not what was asked.
+    expect(rec(c).refunds).toEqual([expect.objectContaining({ amount: 10 })]);
+  });
+
+  it('a full credit is not marked partial', async () => {
+    const c = paidOrder();
+    const r = await post(`/api/admin/collections/${c.id}/gift/0/credit`, {
+      code: CODE,
+      amount: 30,
+    });
+    expect(r.body).toMatchObject({ approved: 30, requested: 30 });
+    expect(r.body).not.toHaveProperty('partial');
   });
 });
 

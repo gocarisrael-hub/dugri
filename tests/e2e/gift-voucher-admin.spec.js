@@ -183,6 +183,59 @@ test('a partial credit takes the full number and an amount', async ({ page, requ
   expect(sent).toEqual({ code: '101614724667', amount: 30 });
 });
 
+// BUYME: Multipass may approve less than asked, and its own words are shown.
+test('a credit Multipass approves only in part says how much of how much', async ({
+  page,
+  request,
+}) => {
+  const name = uniq('זיכוי חלקי');
+  await seed(request, name);
+  await withGift(page, name, { paid: true, gift_vouchers: [{ ...REC }] });
+  await page.route('**/api/admin/collections/*/gift/0/credit*', (route) =>
+    route.fulfill({
+      json: {
+        record: {
+          ...REC,
+          status: 'partially_refunded',
+          refunds: [{ amount: 10, at: '2026-12-02T10:00:00Z' }],
+        },
+        approved: 10,
+        requested: 30,
+        partial: true,
+        message: 'אושר חלקית',
+      },
+    })
+  );
+  await openDialog(page, name);
+  const rec = page.getByTestId('gift-rec');
+  await rec.getByTestId('gift-credit').click();
+  const form = rec.getByTestId('gift-code-form');
+  await form.getByTestId('gift-admin-code').fill('101614724667');
+  await form.getByTestId('gift-admin-amount').fill('30');
+  await form.getByTestId('gift-admin-go').click();
+  await expect(rec.getByTestId('gift-partial-note')).toHaveText(
+    'מולטיפאס זיכו 10 ₪ מתוך 30 ₪ שביקשתם. (אושר חלקית)'
+  );
+  await expect(rec).toContainText('זוכה 10 ₪');
+});
+
+test("a credit Multipass refuses shows Multipass's text", async ({ page, request }) => {
+  const name = uniq('זיכוי נדחה');
+  await seed(request, name);
+  await withGift(page, name, { paid: true, gift_vouchers: [{ ...REC }] });
+  await page.route('**/api/admin/collections/*/gift/0/credit*', (route) =>
+    route.fulfill({ status: 400, json: { error: 'refused', message: 'כרטיס לא מאוקטב' } })
+  );
+  await openDialog(page, name);
+  const rec = page.getByTestId('gift-rec');
+  await rec.getByTestId('gift-credit').click();
+  const form = rec.getByTestId('gift-code-form');
+  await form.getByTestId('gift-admin-code').fill('101614724667');
+  await form.getByTestId('gift-admin-amount').fill('30');
+  await form.getByTestId('gift-admin-go').click();
+  await expect(rec.getByTestId('gift-rec-msg')).toHaveText('מולטיפאס סירבו (כרטיס לא מאוקטב)');
+});
+
 // Review #789: a cancel or credit whose answer never came blocks the voucher until
 // the owner says whether it landed, so a retry can never refund it twice.
 test('an unanswered credit: no buttons, a Multipass check, then her word', async ({

@@ -3,16 +3,32 @@
 // Redemption itself happens only after payment, in the payment block of
 // server/index.js (pay/init and settleVerifiedPayment), never here.
 //
-//   POST /api/collections/:id/gift/list    { owner_token }               → { enabled, copy, gift }
-//   POST /api/collections/:id/gift/check   { owner_token, code }         → { balance }
-//   POST /api/collections/:id/gift/add     { owner_token, code, amount } → { gift }
+//   POST /api/collections/:id/gift/list    { owner_token }               → { enabled, copy, gift, turnstile_site_key }
+//   POST /api/collections/:id/gift/check   { owner_token, code, turnstile_token }         → { balance }
+//   POST /api/collections/:id/gift/add     { owner_token, code, amount, turnstile_token } → { gift }
 //   POST /api/collections/:id/gift/remove  { owner_token, id }           → { gift }
 //
-// THE GUESSING BLOCK (the owner's decision: a block only, no reCAPTCHA): ten
-// failed checks or adds inside a minute, from the same collection or the same
-// client address, block voucher entry for fifteen minutes. A failure is a code
-// that is not a voucher code at all, or one Multipass refuses. Every route is
-// also under a general per-client rate limit, like pay/init.
+// A CAPTCHA ON EVERY CHECK (BUYME's requirement, the owner's choice of Cloudflare
+// Turnstile, 27.12.2026; this reverses the earlier "no reCAPTCHA"): check and add
+// both ask Multipass for the balance, so each needs a fresh Turnstile token,
+// verified with Cloudflare (server/turnstile.js) BEFORE the guessing block's
+// reservation and before Multipass is called. Missing, refused, reused or
+// unverifiable (Cloudflare did not answer) → 403 with the settings message
+// error_captcha, and Multipass is never asked. Not counted as a guess. Without
+// TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY the box is off, like a missing
+// MULTIPASS_* variable. pay/init re-reads the balance of vouchers already held,
+// but those codes passed a captcha on add and the buyer sends no code there, so
+// it is not a guessing path and asks for no token.
+//
+// THE GUESSING BLOCK, kept beside the captcha: ten failed checks or adds inside a
+// minute, from the same collection or the same client address, block voucher
+// entry for fifteen minutes. A failure is a code that is not a voucher code at
+// all, or one Multipass refuses. Every route is also under a general per-client
+// rate limit, like pay/init.
+//
+// MULTIPASS'S OWN WORDS (BUYME's requirement): a refusal shows the buyer the text
+// Multipass sent, cleaned (rules.textFor: no tags, no long digit runs, 200
+// characters at most), and our settings message only when it sent none.
 //
 // The code is never logged, never echoed back, and never sent to the Meta pixel
 // or analytics; the page receives the last four digits only.
@@ -24,6 +40,7 @@ const COPY_KEYS = [
   'error_amount',
   'error_duplicate',
   'blocked',
+  'error_captcha',
   'balance_note',
   'balance_changed',
   'short',
@@ -31,8 +48,9 @@ const COPY_KEYS = [
 
 function registerGiftVouchers(
   app,
-  { db, settings, multipass, rules, clientKey, makeRateLimiter, positiveNumber }
+  { db, settings, multipass, turnstile, rules, clientKey, makeRateLimiter, positiveNumber }
 ) {
+  const captcha = turnstile.makeVerifier();
   const block = rules.makeAttemptBlock({
     limit: positiveNumber(process.env.GIFT_VOUCHER_FAIL_LIMIT, 10),
   });
@@ -42,10 +60,13 @@ function registerGiftVouchers(
     maxKeys: 10000,
   });
 
-  // On only when the owner switched it on AND every MULTIPASS_* variable is set.
-  // A missing variable hides the field: there is no fallback to the test service.
+  // On only when the owner switched it on AND every MULTIPASS_* variable is set
+  // AND both TURNSTILE_* keys are. A missing variable hides the field: there is no
+  // fallback to the test service, and no voucher check without the captcha.
   const enabled = () =>
-    settings.get('gift_voucher', 'enabled') === true && multipass.isConfigured();
+    settings.get('gift_voucher', 'enabled') === true &&
+    multipass.isConfigured() &&
+    turnstile.isConfigured();
   const copy = () => Object.fromEntries(COPY_KEYS.map((k) => [k, settings.get('gift_voucher', k)]));
 
   // Common gate: feature on, rate, owner, block. Returns the collection, or null
@@ -75,7 +96,18 @@ function registerGiftVouchers(
       res.status(429).json({ error: 'blocked', message: settings.get('gift_voucher', 'blocked') });
       return null;
     }
-    return { c, keys };
+    return { c, keys, ip };
+  }
+
+  // The captcha, before anything else that touches Multipass or the block.
+  // Answers the refusal itself and returns false.
+  async function human(req, res, g) {
+    const v = await captcha.verify((req.body || {}).turnstile_token, { remoteip: g.ip });
+    if (v.ok) return true;
+    res
+      .status(403)
+      .json({ error: 'captcha', message: settings.get('gift_voucher', 'error_captcha') });
+    return false;
   }
 
   // Ask Multipass for the balance. Answers the refusal itself and returns null,
@@ -103,12 +135,14 @@ function registerGiftVouchers(
     failed = !r.ok || !(Number(r.balance) > 0);
     block.end(keys, failed);
     if (!r.ok) {
-      // Multipass's own text goes to the log (never with the code); the buyer
-      // sees a general message.
-      console.warn('[gift-voucher] refused: ' + String(r.error || '').slice(0, 120));
-      res
-        .status(400)
-        .json({ error: 'refused', message: settings.get('gift_voucher', 'error_refused') });
+      // Multipass's own text, cleaned, to the log (with its ResultId, never the
+      // code) and to the buyer; ours only when it sent none.
+      const text = rules.textFor(r);
+      console.warn('[gift-voucher] refused: ResultId ' + r.resultId + ' ' + text);
+      res.status(400).json({
+        error: 'refused',
+        message: text || settings.get('gift_voucher', 'error_refused'),
+      });
       return null;
     }
     if (!(Number(r.balance) > 0)) {
@@ -137,12 +171,18 @@ function registerGiftVouchers(
     const b = req.body || {};
     const c = db.getCollection(req.params.id);
     if (!c || c.owner_token !== b.owner_token) return res.status(403).json({ error: 'forbidden' });
-    res.json({ enabled: true, copy: copy(), gift: db.giftHolds(c.id) });
+    res.json({
+      enabled: true,
+      copy: copy(),
+      gift: db.giftHolds(c.id),
+      turnstile_site_key: turnstile.siteKey(),
+    });
   });
 
   app.post('/api/collections/:id/gift/check', async (req, res) => {
     const g = gate(req, res);
     if (!g) return;
+    if (!(await human(req, res, g))) return;
     const code = cleanCode(res, (req.body || {}).code, g.keys);
     if (!code) return;
     const r = await budget(res, code, g.keys);
@@ -156,6 +196,7 @@ function registerGiftVouchers(
   app.post('/api/collections/:id/gift/add', async (req, res) => {
     const g = gate(req, res);
     if (!g) return;
+    if (!(await human(req, res, g))) return;
     const b = req.body || {};
     const code = cleanCode(res, b.code, g.keys);
     if (!code) return;
@@ -330,9 +371,11 @@ function registerGiftVoucherAdmin(
     }
     if (!r.ok) {
       db.closeGiftOp(c.id, n, op.id);
-      return res
-        .status(400)
-        .json({ error: 'refused', message: String(r.error || '').slice(0, 200) });
+      const text = rules.textFor(r);
+      console.warn(
+        '[gift-voucher] ' + db.orderRef(c) + ': credit refused: ResultId ' + r.resultId + ' ' + text
+      );
+      return res.status(400).json({ error: 'refused', message: text });
     }
     const back = Math.abs(Number(r.approved) || 0);
     db.closeGiftOp(c.id, n, op.id, (x) =>
@@ -343,7 +386,13 @@ function registerGiftVoucherAdmin(
         at: new Date().toISOString(),
       })
     );
-    res.json({ record: recordOf(c, n), approved: back });
+    // Multipass may credit less than asked: the dialog says how much of how much.
+    res.json({
+      record: recordOf(c, n),
+      approved: back,
+      requested: amt,
+      ...(back < amt ? { partial: true, message: rules.textFor(r.resultMessage) } : {}),
+    });
   }
 
   app.post('/api/admin/collections/:id/gift/:n/cancel', async (req, res) => {
@@ -380,11 +429,20 @@ function registerGiftVoucherAdmin(
     }
     if (!r.ok) {
       db.closeGiftOp(f.c.id, f.n, op.id);
+      const text = rules.textFor(r);
+      console.warn(
+        '[gift-voucher] ' +
+          db.orderRef(f.c) +
+          ': cancel refused: ResultId ' +
+          r.resultId +
+          ' ' +
+          text
+      );
       return res.status(409).json({
         error: 'needs_code',
         remaining: rules.remainingOf(f.rec),
         recheck: ruledNotLanded(recordOf(f.c, f.n)),
-        message: String(r.error || '').slice(0, 200),
+        message: text,
       });
     }
     db.closeGiftOp(f.c.id, f.n, op.id, (x) => rules.applyDelete(x, new Date().toISOString()));

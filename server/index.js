@@ -77,6 +77,7 @@ const vouchersRoutes = require('./routes/vouchers');
 const giftVoucherRoutes = require('./routes/gift-vouchers');
 const giftRules = require('./gift-vouchers');
 const multipass = require('./multipass');
+const turnstile = require('./turnstile');
 const voucherRules = require('./vouchers');
 
 const app = express();
@@ -2779,6 +2780,7 @@ const giftVouchers = giftVoucherRoutes.registerGiftVouchers(app, {
   db,
   settings,
   multipass,
+  turnstile,
   rules: giftRules,
   clientKey,
   makeRateLimiter,
@@ -4281,6 +4283,7 @@ async function prepareGift(c, order, charged) {
   const holds = giftVouchers.enabled() ? db.giftHoldsForRedeem(c.id) : [];
   if (!holds.length || due <= 0) return { credit, lines: [], covered: 0, remainder: due };
   let changed = false;
+  let said = '';
   for (const h of holds) {
     let r;
     try {
@@ -4298,6 +4301,17 @@ async function prepareGift(c, order, charged) {
       };
     }
     const balance = r.ok ? Number(r.balance) || 0 : 0;
+    if (!r.ok && !said) {
+      said = giftRules.textFor(r);
+      console.warn(
+        '[gift-voucher] ' +
+          db.orderRef(c) +
+          ': re-check refused: ResultId ' +
+          r.resultId +
+          ' ' +
+          said
+      );
+    }
     if (balance < h.amount) {
       changed = true;
       if (balance > 0) db.updateGiftHold(c.id, h.id, { amount: balance, balance });
@@ -4309,7 +4323,10 @@ async function prepareGift(c, order, charged) {
       status: 409,
       refusal: {
         error: 'gift_changed',
-        message: settings.get('gift_voucher', 'balance_changed'),
+        // Multipass's words on a voucher it now refuses, then ours.
+        message: [said, settings.get('gift_voucher', 'balance_changed')]
+          .filter(Boolean)
+          .join(' — '),
         gift: db.giftHolds(c.id),
       },
     };
@@ -4386,7 +4403,9 @@ const giftLine = (r) =>
       ? 'לא ידוע אם מומש (' + r.requested + ' ₪, ' + r.pos_tran_id + ') — לבדוק במולטיפאס'
       : r.status === 'not_attempted'
         ? 'לא נוסה (' + r.requested + ' ₪)'
-        : 'נדחה (' + r.requested + ' ₪)');
+        : 'נדחה (' + r.requested + ' ₪)') +
+  // Multipass's own words, already cleaned (giftRules.textFor) when recorded.
+  (r.error || r.note ? ' — מולטיפאס: ' + (r.error || r.note) : '');
 
 // A redemption came up short: the order stays unpaid. The owner gets every
 // voucher's outcome; the buyer gets her pay link, where only the difference is due.
@@ -4568,7 +4587,13 @@ async function payWithGift(req, res, c, ctx) {
       reportGiftShort(c, out.missing, out.records);
       return res.status(409).json({
         error: 'gift_short',
-        message: settings.get('gift_voucher', 'short'),
+        // Multipass's own text for the line that came up short (or how much it
+        // approved of how much), then what happens next.
+        message: giftRules.shortMessage(out.records, {
+          short: settings.get('gift_voucher', 'short'),
+          partial: settings.get('gift_voucher', 'partial'),
+          interpolate: settings.interpolate,
+        }),
         missing: out.missing,
         gift: db.giftHolds(c.id),
       });

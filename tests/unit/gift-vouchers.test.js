@@ -385,3 +385,107 @@ describe('redeeming every voucher on an order', () => {
     ).toBe(70);
   });
 });
+
+// BUYME: the buyer and the owner see Multipass's own words, cleaned.
+describe("Multipass's own text (textFor)", () => {
+  it('strips <br> and other tags, collapses whitespace and trims', () => {
+    expect(gv.textFor('כרטיס לא מאוקטב <br>')).toBe('כרטיס לא מאוקטב');
+    expect(gv.textFor('<b>שגיאה</b><br/>\n  נסו   שוב <br />')).toBe('שגיאה נסו שוב');
+    expect(gv.textFor('עדיין &lt;br&gt; מקודד')).toBe('עדיין מקודד');
+    expect(gv.textFor('a\u0000b\tc')).toBe('a b c');
+  });
+
+  it('caps at 200 characters', () => {
+    const t = gv.textFor('א'.repeat(500));
+    expect(t.length).toBe(200);
+    expect(t.endsWith('…')).toBe(true);
+  });
+
+  it('never echoes a voucher number (any run of eight or more digits)', () => {
+    expect(gv.textFor('השובר 1016123456789012 לא פעיל')).toBe('השובר •••• לא פעיל');
+    // Short numbers (an error code, an amount) stay.
+    expect(gv.textFor('שגיאה 34, יתרה 120')).toBe('שגיאה 34, יתרה 120');
+  });
+
+  it('reads a reply: ErrorMessage first, then ResultMessage, else nothing', () => {
+    expect(gv.textFor({ error: 'נדחה <br>', resultMessage: 'אחר' })).toBe('נדחה');
+    expect(gv.textFor({ error: '', resultMessage: 'בהודעת התוצאה' })).toBe('בהודעת התוצאה');
+    expect(gv.textFor({ error: null, resultMessage: '' })).toBe('');
+    expect(gv.textFor(null)).toBe('');
+    expect(gv.textFor(' <br> ')).toBe('');
+  });
+});
+
+describe('the buyer message when vouchers come up short (shortMessage)', () => {
+  const interpolate = (t, v) => t.replace(/\{(\w+)\}/g, (m, k) => (k in v ? v[k] : m));
+  const copy = {
+    short: 'השלימו באשראי',
+    partial: 'אושרו {approved} מתוך {requested}',
+    interpolate,
+  };
+
+  it("Multipass's text for a refused line, then what happens next", () => {
+    const records = [
+      { status: 'redeemed', requested: 20, approved: 20 },
+      { status: 'refused', requested: 59, approved: 0, error: 'כרטיס לא מאוקטב' },
+      { status: 'not_attempted', requested: 10, approved: 0 },
+    ];
+    expect(gv.shortMessage(records, copy)).toBe('כרטיס לא מאוקטב — השלימו באשראי');
+  });
+
+  it('a partial approval with no text says how much of how much', () => {
+    const records = [{ status: 'redeemed', requested: 79, approved: 60 }];
+    expect(gv.shortMessage(records, copy)).toBe('אושרו 60 מתוך 79 — השלימו באשראי');
+  });
+
+  it('a partial approval Multipass explained: the amounts, and its words beside them', () => {
+    const records = [{ status: 'redeemed', requested: 79, approved: 60, note: 'אושר חלקית' }];
+    expect(gv.shortMessage(records, copy)).toBe('אושרו 60 מתוך 79 (אושר חלקית) — השלימו באשראי');
+  });
+
+  it('falls back to the settings message alone when Multipass said nothing', () => {
+    expect(gv.shortMessage([{ status: 'refused', requested: 79, approved: 0 }], copy)).toBe(
+      'השלימו באשראי'
+    );
+    expect(gv.shortMessage([{ status: 'unknown', requested: 79, approved: 0 }], copy)).toBe(
+      'השלימו באשראי'
+    );
+  });
+});
+
+describe('redeeming keeps Multipass text, cleaned', () => {
+  it('a refusal records the cleaned ErrorMessage, and a partial approval its ResultMessage', async () => {
+    const client = {
+      addTransaction: vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          approved: 30,
+          mltpTransactionId: '9',
+          resultMessage: 'אושר <br> חלקית',
+        })
+        .mockResolvedValueOnce({ ok: false, resultId: 34, error: 'כרטיס לא מאוקטב <br>' }),
+      getLastTransactions: vi.fn(),
+    };
+    const out = await gv.redeemAll({
+      client,
+      lines: [
+        { code: '1016000000000001', amount: 40 },
+        { code: '1016000000000002', amount: 39 },
+      ],
+      total: 79,
+      orderRef: 'D-1-r1',
+    });
+    // The first came up short, so the second is not attempted.
+    expect(out.records[0]).toMatchObject({ approved: 30, note: 'אושר חלקית' });
+    expect(out.records[1].status).toBe('not_attempted');
+
+    const refused = await gv.redeemAll({
+      client: { addTransaction: async () => ({ ok: false, error: 'כרטיס לא מאוקטב <br>' }) },
+      lines: [{ code: '1016000000000003', amount: 10 }],
+      total: 10,
+      orderRef: 'D-2-r1',
+    });
+    expect(refused.records[0]).toMatchObject({ status: 'refused', error: 'כרטיס לא מאוקטב' });
+  });
+});

@@ -11,8 +11,12 @@
 //     away never loses balance;
 //   • pricing order: price × copies, coupon, shipping, then gift vouchers;
 //   • any number of vouchers per order;
-//   • guessing is stopped by a BLOCK only (10 failures a minute → 15 minutes),
-//     no reCAPTCHA.
+//   • guessing is stopped by a BLOCK (10 failures a minute → 15 minutes) AND,
+//     since 27.12.2026, a captcha on every check: Cloudflare Turnstile, which
+//     BUYME required before their review (server/turnstile.js). This reverses the
+//     spec's "no reCAPTCHA";
+//   • Multipass's own words reach the buyer and the owner (BUYME's requirement),
+//     cleaned by textFor() below; our settings copy is only the fallback.
 
 // --- the guessing block -----------------------------------------------------
 
@@ -118,6 +122,53 @@ function cleanAmount(v, max) {
   return fromAgorot(a);
 }
 
+// --- Multipass's own words ----------------------------------------------------
+
+// What Multipass said, fit to show a person: its ErrorMessage, or its
+// ResultMessage when that is where the explanation is. Tags go (the test service
+// answers an inactive card with "כרטיס לא מאוקטב <br>"), so do control
+// characters; whitespace is collapsed and the text capped at 200 characters. Any
+// run of eight or more digits is masked, so a voucher number can never be echoed
+// back, whatever Multipass puts in its text. '' when there is nothing to show:
+// the caller falls back to its own settings message.
+const TEXT_MAX = 200;
+function textFor(raw) {
+  const pick = raw && typeof raw === 'object' ? raw.error || raw.resultMessage || '' : raw;
+  let t = String(pick == null ? '' : pick)
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&lt;[^]*?&gt;/gi, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\d{8,}/g, '••••')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (t.length > TEXT_MAX) t = t.slice(0, TEXT_MAX - 1).trimEnd() + '…';
+  return t;
+}
+
+// The buyer's message when the vouchers did not cover what they were meant to:
+// for the first line that came up short, Multipass's own text for a refusal, or
+// for a partial approval how much it approved of how much (with Multipass's
+// words in brackets, when it sent any); then `short`, which says what happens
+// next. `partial` is the settings template ({approved},
+// {requested}); `interpolate` is settings.interpolate.
+function shortMessage(records, { short, partial, interpolate }) {
+  const r = (records || []).find(
+    (x) => x.status !== 'not_attempted' && toAgorot(x.approved) < toAgorot(x.requested)
+  );
+  let first = '';
+  if (r && toAgorot(r.approved) > 0) {
+    // Partial: how much of how much, then whatever Multipass said about it.
+    const note = textFor(r.note);
+    first =
+      interpolate(partial || '', { approved: r.approved, requested: r.requested }) +
+      (note ? ' (' + note + ')' : '');
+  } else if (r) {
+    first = textFor(r.error);
+  }
+  return [first, short].filter(Boolean).join(' — ');
+}
+
 // --- redeeming ---------------------------------------------------------------
 
 // PosTranId: ours, at most 50 characters, unique per ATTEMPT. One voucher line
@@ -205,13 +256,15 @@ async function redeemOne({
         posTranId: id,
       };
     }
-    if (!r.ok) return { status: 'refused', error: r.error || '', posTranId: id };
+    if (!r.ok) return { status: 'refused', error: textFor(r), posTranId: id };
     return {
       status: 'redeemed',
       approved: Number(r.approved) || 0,
       mltpTransactionId: r.mltpTransactionId || null,
       companyId: r.companyId == null ? null : r.companyId,
       posTranId: id,
+      // Multipass's word on an approval, kept for a partial one.
+      note: textFor(r.resultMessage),
     };
   }
   return { status: 'unknown', posTranId: posTranId(orderRef, line, 2) };
@@ -276,9 +329,10 @@ async function redeemAll({
       if (r.companyId != null) rec.company_id = r.companyId;
       rec.status = 'redeemed';
       rec.redeemed_at = now().toISOString();
+      if (r.note && toAgorot(r.approved) < toAgorot(l.amount)) rec.note = r.note;
     } else {
       rec.status = r.status === 'unknown' ? 'unknown' : 'refused';
-      if (r.error) rec.error = String(r.error).slice(0, 200);
+      if (r.error) rec.error = textFor(r.error);
     }
     missing += Math.max(0, toAgorot(l.amount) - toAgorot(rec.approved));
     records.push(rec);
@@ -466,6 +520,8 @@ module.exports = {
   defaultAmount,
   cleanAmount,
   posTranId,
+  textFor,
+  shortMessage,
   findOurs,
   redeemOne,
   redeemAll,
