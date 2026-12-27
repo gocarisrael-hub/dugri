@@ -39,6 +39,9 @@ const COPY_KEYS = [
   'error_unavailable',
   'error_amount',
   'error_duplicate',
+  'already_held',
+  'title_check',
+  'title_add',
   'blocked',
   'error_captcha',
   'balance_note',
@@ -154,6 +157,17 @@ function registerGiftVouchers(
     return r;
   }
 
+  // "Already on the order with X ₪": the owner's text with the amount, or the
+  // older amount-less one if she saved that empty.
+  function heldText(amount) {
+    const shekels = String(Math.round(Number(amount) * 100) / 100);
+    const tpl = settings.get('gift_voucher', 'already_held');
+    return (
+      (tpl && settings.interpolate(tpl, { amount: shekels })) ||
+      settings.get('gift_voucher', 'error_duplicate')
+    );
+  }
+
   function cleanCode(res, raw, keys) {
     const code = multipass.normalizeCode(raw);
     if (!code) {
@@ -187,6 +201,10 @@ function registerGiftVouchers(
     if (!code) return;
     const r = await budget(res, code, g.keys);
     if (!r) return;
+    // Already on this order: the balance still (nothing is taken until the order
+    // is paid), with how much of it is on, and no redeem step on the page.
+    const held = db.heldGiftAmount(g.c.id, code);
+    if (held != null) return res.json({ balance: r.balance, held, message: heldText(held) });
     res.json({ balance: r.balance });
   });
 
@@ -214,6 +232,11 @@ function registerGiftVouchers(
       balance: r.balance,
       companyId: r.companyId,
     });
+    if (out.error === 'duplicate') {
+      return res
+        .status(400)
+        .json({ error: 'duplicate', held: out.held, message: heldText(out.held) });
+    }
     if (out.error) {
       return res
         .status(400)

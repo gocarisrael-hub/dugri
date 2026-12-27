@@ -33,6 +33,7 @@ export const WEBKIT_SPECS = [
   'collect-toast-layer',
   'home-view-size',
   'gift-voucher-toggle',
+  'gift-voucher-dialog',
 ];
 
 export default defineConfig({

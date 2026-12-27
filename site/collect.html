@@ -2075,6 +2075,35 @@
         padding: 0;
         margin-inline-start: auto;
       }
+      /* The error dialog: the shared message card's look (and its redesign
+         restyle, css/rd/collect.css .msg-modal-card) in a native <dialog>. */
+      .gift-dialog {
+        margin: auto;
+        padding: 0;
+        border: 0;
+        background: none;
+        width: min(360px, calc(100% - 32px));
+        max-width: none;
+        overflow: visible;
+      }
+      .gift-dialog::backdrop {
+        background: rgba(0, 0, 0, 0.5);
+      }
+      .gift-dialog .msg-modal-card {
+        width: 100%;
+      }
+      .gift-dialog-title {
+        font-size: 18px;
+        font-weight: 800;
+        margin: 0 0 8px;
+        overflow-wrap: anywhere;
+      }
+      .gift-dialog-text {
+        font-size: 15px;
+        line-height: 1.5;
+        margin: 0 0 18px;
+        overflow-wrap: anywhere;
+      }
       .gift-captcha {
         margin-top: 8px;
         max-width: 100%;
@@ -3580,6 +3609,36 @@
               >אישור הזמנה</span
             >
           </div>
+          <!-- A failed "בדיקת יתרה" / "מימוש": the title says which, the body is the
+               message (Multipass's own words, or the owner's text). A native modal
+               dialog: focus moves in, Esc closes it, and closing hands focus back
+               to the code field (js/gift-voucher.js). -->
+          <dialog
+            class="gift-dialog"
+            id="giftDialog"
+            aria-labelledby="giftDialogTitle"
+            aria-describedby="giftDialogText"
+            data-testid="gift-dialog"
+          >
+            <div class="msg-modal-card">
+              <h3
+                class="gift-dialog-title"
+                id="giftDialogTitle"
+                data-testid="gift-dialog-title"
+              ></h3>
+              <p class="gift-dialog-text" id="giftDialogText" data-testid="gift-dialog-text"></p>
+              <div class="msg-modal-actions">
+                <button
+                  type="button"
+                  id="giftDialogOk"
+                  data-testid="gift-dialog-ok"
+                  data-edit="collect-gift-dialog-ok"
+                >
+                  הבנתי
+                </button>
+              </div>
+            </div>
+          </dialog>
         </div>
 
         <!-- Copies of the same deck. One control for the whole order — the words

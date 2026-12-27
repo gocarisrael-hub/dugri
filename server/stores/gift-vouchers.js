@@ -73,11 +73,21 @@ function giftVouchersBlock({ _db, saveDb, uid, nowIso, now = () => Date.now() })
       return liveHolds(cid).map((h) => ({ ...h }));
     },
 
+    // How much of this voucher is already on the order (a live hold), or null.
+    // Matched on the code exactly as addGiftHold refuses a second one; only the
+    // amount comes back.
+    heldGiftAmount(cid, code) {
+      const h = liveHolds(cid).find((x) => x.code === String(code));
+      return h ? h.amount : null;
+    },
+
     // Add a voucher the buyer checked. The same code twice is refused, so one
-    // balance can never be counted twice toward an order.
+    // balance can never be counted twice toward an order; the refusal says how
+    // much of it is already on.
     addGiftHold(cid, { code, amount, balance, companyId }) {
       const list = liveHolds(cid);
-      if (list.some((h) => h.code === code)) return { error: 'duplicate' };
+      const dup = list.find((h) => h.code === String(code));
+      if (dup) return { error: 'duplicate', held: dup.amount };
       if (list.length >= MAX_HOLDS) return { error: 'too_many' };
       const hold = {
         id: uid(),

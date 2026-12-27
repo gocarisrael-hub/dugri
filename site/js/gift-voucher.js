@@ -59,6 +59,7 @@ export function createGiftVoucher({ api, ownerToken, onChange = () => {} }) {
   const msg = $('giftMsg');
   const summary = $('giftSummary');
   const captchaEl = $('giftCaptcha');
+  const dialog = $('giftDialog');
   if (!box) return null;
 
   let enabled = false;
@@ -146,6 +147,27 @@ export function createGiftVoucher({ api, ownerToken, onChange = () => {} }) {
       body: JSON.stringify({ owner_token: ownerToken, ...body }),
     });
 
+  // A failed check or redeem: the message inline AND in a dialog, so it cannot be
+  // missed. `which` picks the title ('check' or 'add'). Successes stay inline.
+  function fail(which, text) {
+    const message = text || copy.error_unavailable || '';
+    setMsg(message, 'err');
+    if (!dialog || typeof dialog.showModal !== 'function') return;
+    $('giftDialogTitle').textContent = (which === 'add' ? copy.title_add : copy.title_check) || '';
+    $('giftDialogText').textContent = message;
+    if (!dialog.open) dialog.showModal();
+    $('giftDialogOk').focus();
+  }
+  if (dialog) {
+    $('giftDialogOk').onclick = () => dialog.close();
+    // Esc, the button, or anything else that closes it: back to the code field.
+    dialog.addEventListener('close', () => codeIn.focus());
+    // A click on the backdrop (the dialog element itself, outside its card).
+    dialog.addEventListener('click', (e) => {
+      if (e.target === dialog) dialog.close();
+    });
+  }
+
   function setMsg(text, kind) {
     msg.textContent = text || '';
     msg.classList.toggle('ok', kind === 'ok');
@@ -200,21 +222,29 @@ export function createGiftVoucher({ api, ownerToken, onChange = () => {} }) {
 
   async function check() {
     const code = codeIn.value.replace(/[\s-]/g, '');
-    if (!CODE_RE.test(code)) return setMsg(copy.error_invalid, 'err');
+    if (!CODE_RE.test(code)) return fail('check', copy.error_invalid);
     checkBtn.disabled = true;
     setMsg('');
     try {
       const r = await postHuman('/gift/check', { code });
+      const note = String(copy.balance_note || '').replace('{balance}', fmt(r.balance));
+      if (r.held != null) {
+        // Already on the order: say with how much and how to change it, and offer
+        // no amount (the server would refuse a second hold on the same voucher).
+        checked = null;
+        redeem.classList.add('hidden');
+        return setMsg([note, r.message].filter(Boolean).join('. '), 'ok');
+      }
       checked = { code, balance: r.balance };
       const left = Math.max(0, cents(due) - sumCents());
       amountIn.value = fmt(nis(Math.min(cents(r.balance), left)));
       redeem.classList.remove('hidden');
-      setMsg(String(copy.balance_note || '').replace('{balance}', fmt(r.balance)), 'ok');
+      setMsg(note, 'ok');
       amountIn.focus();
     } catch (err) {
       checked = null;
       redeem.classList.add('hidden');
-      setMsg((err.body && err.body.message) || copy.error_unavailable, 'err');
+      fail('check', err.body && err.body.message);
     } finally {
       checkBtn.disabled = false;
     }
@@ -224,7 +254,7 @@ export function createGiftVoucher({ api, ownerToken, onChange = () => {} }) {
     if (!checked) return;
     const amount = Number(String(amountIn.value).replace(',', '.'));
     if (!(amount > 0) || cents(amount) > cents(checked.balance)) {
-      return setMsg(copy.error_amount, 'err');
+      return fail('add', copy.error_amount);
     }
     addBtn.disabled = true;
     try {
@@ -235,7 +265,12 @@ export function createGiftVoucher({ api, ownerToken, onChange = () => {} }) {
       setMsg('');
       changed();
     } catch (err) {
-      setMsg((err.body && err.body.message) || copy.error_unavailable, 'err');
+      if (err.body && err.body.error === 'duplicate') {
+        // On the order already (say, added from another tab): no amount to offer.
+        checked = null;
+        redeem.classList.add('hidden');
+      }
+      fail('add', err.body && err.body.message);
     } finally {
       addBtn.disabled = false;
     }
