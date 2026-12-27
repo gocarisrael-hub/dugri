@@ -2007,32 +2007,54 @@
         color: var(--ink);
       }
       /* BUYME gift vouchers: the coupon box's look, folded behind one row in both
-         the live page and the redesign (the coupon field is only folded in rd). */
-      .gift-toggle {
+         the live page and the redesign (the coupon field is only folded in rd).
+         The row is the coupon row's quiet underlined text, with BUYME's own logo
+         beside it, and draws NO box. Its selector is two ids on purpose: the page's
+         solid-button rule above (button:not(.ghost)…, a border, overflow: hidden and
+         the press wipe) and the redesign's checkout pill (css/rd/collect.css,
+         html.rd #payPanel button) both outrank a class, and together they drew a
+         pill whose rounded edge cut "יש" off (the owner, 2026-12-27). Nothing here
+         may clip: tests/e2e/gift-voucher-toggle.spec.js measures it. */
+      #giftBox #giftToggle {
+        position: static;
         display: inline-flex;
         align-items: center;
-        gap: 8px;
-        padding: 4px 0;
+        gap: 10px;
+        max-width: 100%;
+        min-height: 44px;
+        padding: 2px 0;
         border: 0;
         border-radius: 0;
+        overflow: visible;
         background: none;
         color: var(--ink);
         font-size: 14px;
         font-weight: 700;
-        text-decoration: underline;
-        text-underline-offset: 3px;
+        text-align: start;
         cursor: pointer;
+        transform: none;
       }
-      .gift-toggle:hover {
+      #giftBox #giftToggle::before {
+        display: none;
+      }
+      #giftBox #giftToggle:hover {
         filter: none;
       }
-      .gift-badge {
-        display: inline-block;
-        padding: 1px 6px;
-        border: 1px solid currentColor;
-        font-size: 11px;
-        letter-spacing: 0.06em;
-        text-decoration: none;
+      #giftBox #giftToggle:focus-visible {
+        outline: 2px solid var(--ink);
+        outline-offset: 2px;
+      }
+      .gift-toggle-text {
+        text-decoration: underline;
+        text-underline-offset: 3px;
+      }
+      /* The logo as BUYME drew it (215x199: the bird, the wordmark, the tagline),
+         neither recoloured nor cropped; only its height is set. */
+      .gift-logo {
+        display: block;
+        flex: none;
+        height: 36px;
+        width: auto;
       }
       .gift-box:not(.open) .gift-body {
         display: none;
@@ -3472,8 +3494,15 @@
             aria-controls="giftBody"
             data-testid="gift-toggle"
           >
-            <span data-edit="collect-gift-toggle">יש לכם שובר מתנה?</span>
-            <span class="gift-badge" data-edit="collect-gift-badge">BUYME</span>
+            <span class="gift-toggle-text" data-edit="collect-gift-toggle">יש לכם שובר מתנה?</span>
+            <img
+              class="gift-logo"
+              src="/assets/partners/buyme-logo.png"
+              alt="BUYME"
+              width="215"
+              height="199"
+              decoding="async"
+            />
           </button>
           <div class="gift-body" id="giftBody">
             <ul class="gift-list" id="giftList" data-testid="gift-list"></ul>

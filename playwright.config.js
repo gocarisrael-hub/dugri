@@ -32,6 +32,7 @@ export const WEBKIT_SPECS = [
   'rd-options-nav',
   'collect-toast-layer',
   'home-view-size',
+  'gift-voucher-toggle',
 ];
 
 export default defineConfig({

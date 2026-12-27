@@ -138,11 +138,11 @@ for (const mode of ['live', 'redesign']) {
     await fakeGift(page, { balances: { 101614724667: 50 } });
     await openOwnerCheckout(page, request);
 
-    // 1. Closed: one row with the BUYME tag, no field yet.
+    // 1. Closed: one row with BUYME's logo, no field yet.
     const toggle = page.getByTestId('gift-toggle');
     await expect(toggle).toBeVisible();
     await expect(toggle).toContainText('יש לכם שובר מתנה?');
-    await expect(toggle).toContainText('BUYME');
+    await expect(toggle.getByRole('img', { name: 'BUYME' })).toBeVisible();
     await expect(page.getByTestId('gift-code')).toBeHidden();
 
     // 2. Open: digits only, no expiry field.
