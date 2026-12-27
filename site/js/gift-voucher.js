@@ -9,6 +9,35 @@
 // The fixed labels are data-edit text in collect.html; the messages come from the
 // server (settings section gift_voucher), so every word is the owner's to change.
 // Nothing here reaches analytics or the Meta pixel.
+//
+// THE CAPTCHA (BUYME's requirement): every balance check — "בדיקת יתרה" and
+// "מימוש", which re-reads the balance — carries a fresh Cloudflare Turnstile
+// token, which the server verifies before it asks Multipass. A token is good for
+// one call, so the widget is reset after each. Cloudflare's script loads only
+// when the box is shown and opened, never on a page without the box.
+
+const TURNSTILE_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+const TOKEN_WAIT_MS = 20000;
+let scriptLoad = null;
+function loadTurnstile() {
+  if (window.turnstile) return Promise.resolve(window.turnstile);
+  if (!scriptLoad) {
+    scriptLoad = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = TURNSTILE_SRC;
+      s.async = true;
+      s.onload = () =>
+        window.turnstile ? resolve(window.turnstile) : reject(new Error('turnstile'));
+      s.onerror = () => {
+        scriptLoad = null;
+        s.remove();
+        reject(new Error('turnstile'));
+      };
+      document.head.appendChild(s);
+    });
+  }
+  return scriptLoad;
+}
 
 const CODE_RE = /^\d{1,40}$/;
 const cents = (n) => Math.round(Number(n) * 100);
@@ -29,6 +58,7 @@ export function createGiftVoucher({ api, ownerToken, onChange = () => {} }) {
   const moreBtn = $('giftMoreBtn');
   const msg = $('giftMsg');
   const summary = $('giftSummary');
+  const captchaEl = $('giftCaptcha');
   if (!box) return null;
 
   let enabled = false;
@@ -37,6 +67,77 @@ export function createGiftVoucher({ api, ownerToken, onChange = () => {} }) {
   let due = 0;
   let checked = null; // { code, balance }
   let wasCovered = false; // whether the pay button currently reads "אישור הזמנה"
+  let siteKey = null;
+  let widget = null; // the Turnstile widget id
+  let token = null; // a fresh token not yet spent
+  const waiting = []; // callers waiting for the next token
+
+  // Draw the widget once, the first time the box is open.
+  async function ensureCaptcha() {
+    if (widget != null || !siteKey || !captchaEl) return;
+    const ts = await loadTurnstile();
+    if (widget != null) return;
+    widget = ts.render(captchaEl, {
+      sitekey: siteKey,
+      language: 'he',
+      theme: 'light',
+      size: 'flexible',
+      callback: (t) => {
+        const w = waiting.shift();
+        if (w) w(t);
+        else token = t;
+      },
+      'expired-callback': () => {
+        token = null;
+      },
+      'error-callback': () => {
+        token = null;
+      },
+    });
+  }
+  // The next unspent token, or null after TOKEN_WAIT_MS (say, a challenge the
+  // buyer has not solved).
+  async function nextToken() {
+    await ensureCaptcha();
+    if (token) {
+      const t = token;
+      token = null;
+      return t;
+    }
+    return new Promise((resolve) => {
+      const w = (t) => {
+        clearTimeout(timer);
+        resolve(t);
+      };
+      const timer = setTimeout(() => {
+        const i = waiting.indexOf(w);
+        if (i >= 0) waiting.splice(i, 1);
+        resolve(null);
+      }, TOKEN_WAIT_MS);
+      waiting.push(w);
+    });
+  }
+  // A token was sent: it is spent whatever the answer, so ask for a new one.
+  function spent() {
+    token = null;
+    if (widget != null && window.turnstile) window.turnstile.reset(widget);
+  }
+  // Post with a fresh token; the token is spent after the call either way.
+  async function postHuman(path, body) {
+    let t;
+    try {
+      t = await nextToken();
+    } catch {
+      t = null;
+    }
+    if (!t) throw { body: { error: 'captcha', message: copy.error_captcha } };
+    try {
+      return await post(path, { ...body, turnstile_token: t });
+    } finally {
+      spent();
+    }
+  }
+  const openCaptcha = () => ensureCaptcha().catch(() => {});
 
   const post = (path, body) =>
     api(path, {
@@ -103,7 +204,7 @@ export function createGiftVoucher({ api, ownerToken, onChange = () => {} }) {
     checkBtn.disabled = true;
     setMsg('');
     try {
-      const r = await post('/gift/check', { code });
+      const r = await postHuman('/gift/check', { code });
       checked = { code, balance: r.balance };
       const left = Math.max(0, cents(due) - sumCents());
       amountIn.value = fmt(nis(Math.min(cents(r.balance), left)));
@@ -127,7 +228,7 @@ export function createGiftVoucher({ api, ownerToken, onChange = () => {} }) {
     }
     addBtn.disabled = true;
     try {
-      const r = await post('/gift/add', { code: checked.code, amount });
+      const r = await postHuman('/gift/add', { code: checked.code, amount });
       holds = r.gift || [];
       box.classList.remove('adding');
       resetEntry();
@@ -153,6 +254,7 @@ export function createGiftVoucher({ api, ownerToken, onChange = () => {} }) {
   toggle.onclick = () => {
     const open = !box.classList.contains('open');
     setOpen(open);
+    if (open) openCaptcha();
     if (open && !holds.length) codeIn.focus();
   };
   checkBtn.onclick = check;
@@ -168,6 +270,7 @@ export function createGiftVoucher({ api, ownerToken, onChange = () => {} }) {
     box.classList.add('adding');
     resetEntry();
     renderList();
+    openCaptcha();
     codeIn.focus();
   };
 
@@ -175,8 +278,10 @@ export function createGiftVoucher({ api, ownerToken, onChange = () => {} }) {
     async load() {
       try {
         const r = await post('/gift/list', {});
-        enabled = !!r.enabled;
+        // No site key, no box: a check without the captcha would be refused anyway.
+        enabled = !!r.enabled && !!r.turnstile_site_key;
         if (!enabled) return;
+        siteKey = r.turnstile_site_key;
         copy = r.copy || {};
         holds = r.gift || [];
         box.classList.remove('hidden');

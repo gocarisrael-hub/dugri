@@ -39,6 +39,10 @@ const ERRORS = {
   invalid: 'הפעולה לא נשלחה',
 };
 
+// A note to show once on a row after it is redrawn: Multipass credited less than
+// asked. Keyed by collection and record.
+const notes = new Map();
+
 const remaining = (r) => {
   if (r.status === 'cancelled') return 0;
   const back = (r.refunds || []).reduce((s, f) => s + Math.round(Number(f.amount) * 100), 0);
@@ -77,6 +81,16 @@ function row(c, rec, n, key, rerender) {
     .filter(Boolean)
     .join(' · ');
   sec.appendChild(head);
+  const noteKey = c.id + ':' + n;
+  if (notes.has(noteKey)) {
+    const note = document.createElement('div');
+    note.className = 'gift-warn';
+    note.dataset.testid = 'gift-partial-note';
+    note.setAttribute('role', 'status');
+    note.textContent = notes.get(noteKey);
+    notes.delete(noteKey);
+    sec.appendChild(note);
+  }
   const refs = [
     ['MltpTransactionId', rec.mltp_tx_id],
     ['PosTranId', rec.pos_tran_id],
@@ -139,6 +153,18 @@ function row(c, rec, n, key, rerender) {
     };
     const done = (r) => {
       c.order.gift_vouchers[n] = r.json.record;
+      // Multipass's own text comes cleaned from the server (no tags, no numbers).
+      if (r.json.partial) {
+        notes.set(
+          c.id + ':' + n,
+          'מולטיפאס זיכו ' +
+            r.json.approved +
+            ' ₪ מתוך ' +
+            r.json.requested +
+            ' ₪ שביקשתם.' +
+            (r.json.message ? ' (' + r.json.message + ')' : '')
+        );
+      }
       rerender();
     };
     const fail = (r) => {

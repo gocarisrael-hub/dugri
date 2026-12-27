@@ -23,6 +23,23 @@ to the test service, the same rule as `PAYMENT_PROVIDER` in `server/TRANZILA.md`
 | `MULTIPASS_POS_ID`     | `PosId`                                                                |
 | `MULTIPASS_TIMEOUT_MS` | _optional_, 10000                                                      |
 
+The captcha on every voucher check (Cloudflare Turnstile, below) needs two more,
+under the same rule: without both, the box is not shown and the routes refuse.
+
+| Variable               | Value                                                                  |
+| ---------------------- | ---------------------------------------------------------------------- |
+| `TURNSTILE_SITE_KEY`   | the widget's site key (public; the page gets it from `gift/list`)      |
+| `TURNSTILE_SECRET_KEY` | the widget's secret key (server only)                                  |
+| `TURNSTILE_HOSTNAMES`  | _optional_, comma-separated: the hostnames a token must have come from |
+
+Both keys are set on staging and production (27.12.2026), from one managed-mode
+widget in the Cloudflare dashboard for `dugri-israel.co.il` and
+`dugri-staging.up.railway.app`. A new environment needs its hostname added to that
+widget. Cloudflare's documented test keys (site `1x00000000000000000000AA`, secret
+`1x0000000000000000000000000000000AA` always passes; `2x…` always fails) are for
+tests only: the test site key hands out the same dummy token every time, which our
+single-use rule refuses from the second check on.
+
 | Service    | Address                                                         |
 | ---------- | --------------------------------------------------------------- |
 | Test       | `https://wstestsec1.mltp.co.il/GenericTransactionsService.asmx` |
@@ -54,8 +71,26 @@ takes one `tranInfo` element; the client adds the credentials, `PosId` and
 | `GetLastTransactions` | `CardId 0`, `CardCode`, `PinNumber 0`, `RecordsNumToShow`                                                                                   | `HistoryTranInfo` rows: `TranId`, `PosTranId`, `ApprovedSum` (shekels), `IsActive`, `DeletedDate` |
 
 `ResultId` 0 is success; anything else is a refusal with its text in
-`ErrorMessage`. There is no table of error codes. The buyer sees a general message;
-the text goes to the log (never with the voucher code).
+`ErrorMessage` (some replies carry it in `ResultMessage` instead). There is no
+table of error codes.
+
+**Multipass's own text is shown** (BUYME's requirement, 27.12.2026), to the buyer on
+every refusal she meets (a balance check, an add, the re-check at pay/init, a
+redemption at pay/init) and to the owner in the order dialog (cancel, credit) and
+in the short-redemption alert. It is cleaned first (`textFor` in
+`server/gift-vouchers.js`): tags stripped (the test service answers an inactive
+card with `כרטיס לא מאוקטב <br>`, ResultId 34), control characters and extra
+whitespace removed, any run of 8+ digits masked so a voucher number is never echoed,
+and capped at 200 characters. `ErrorMessage` first, then `ResultMessage`. When
+Multipass sends nothing, the settings message is the fallback. The log keeps
+`ResultId` plus the cleaned text, never the code.
+
+**Partial approval.** BUYME's note calls the approved amount "ApprovedBudgetSum";
+the WSDL has only `ApprovedSum` (and `ApprovedPoints`), so `ApprovedSum` it is. When
+it is below what was asked, the buyer sees how much of how much (settings
+`partial`, `{approved}` and `{requested}`), with Multipass's words beside it when it
+sent any; an admin credit answers `partial`, `approved` and `requested`, and the
+dialog says so.
 
 **`ResultId` 0 does not mean money moved.** `ApprovedSum` is what was taken. It can
 be less than asked for (a partial approval) or zero.
@@ -188,9 +223,24 @@ only adds the voucher to the order as a hold.
     after a short pause (`GIFT_VOUCHER_RECHECK_MS`, default 3000), since the
     transaction may still be on its way inside Multipass.
 
-**The guessing block:** 10 failed checks or adds inside a minute, by collection or
-by client address, block voucher entry for 15 minutes. No reCAPTCHA (the owner's
-decision). Removing a voucher is never blocked.
+**The captcha (Cloudflare Turnstile):** BUYME required one before their review,
+and the owner chose Turnstile (27.12.2026), reversing the spec's "no reCAPTCHA".
+Every call that asks Multipass for a balance on the buyer's behalf, `gift/check`
+and `gift/add`, carries a fresh token (`turnstile_token`). The server verifies it
+at Cloudflare's siteverify (`server/turnstile.js`, 5 s timeout) BEFORE the
+guessing block reserves an attempt and before Multipass is called. Missing,
+refused, reused or unverifiable (siteverify unreachable, logged) → 403 with the
+settings message `error_captcha`; Multipass is never asked, and it is not counted
+as a guess. A token is good once: besides Cloudflare's own check, the server
+remembers accepted tokens for ten minutes. The page resets the widget after every
+call, and loads Cloudflare's script only when the voucher box is shown and opened.
+`pay/init` re-reads the balance of vouchers already held, but those passed a
+captcha on add and the buyer sends no code there, so it asks for no token. The app
+sends no Content-Security-Policy, so nothing else had to allow the script.
+
+**The guessing block**, kept beside the captcha: 10 failed checks or adds inside a
+minute, by collection or by client address, block voucher entry for 15 minutes.
+Removing a voucher is never blocked.
 
 **Where the code lives:** only in `gift_holds` in the data file, apart from every
 collection, until its redemption finishes or the hold is removed or a day old. Day-old

@@ -212,11 +212,16 @@ async function call(method, fields, opts = {}) {
   return { raw, resultId, error: resultId === 0 ? null : readTag(raw, 'ErrorMessage') || '' };
 }
 
+// `error` is Multipass's ErrorMessage on a refusal; `resultMessage` its
+// ResultMessage, which some replies carry the explanation in instead. Both are
+// Multipass's own words, raw (they may hold markup such as "<br>"): before a
+// person sees one it goes through textFor() in server/gift-vouchers.js.
 function common(r) {
   return {
     ok: r.resultId === 0,
     resultId: r.resultId,
     error: r.error,
+    resultMessage: readTag(r.raw, 'ResultMessage') || '',
   };
 }
 
@@ -250,7 +255,6 @@ function transactionReply(r) {
     mltpTransactionId: readTag(r.raw, 'MltpTransactionId') || null,
     balance: fromAgorot(readInt(r.raw, 'UpdatedBugdet')),
     companyId: readInt(r.raw, 'CompanyId'),
-    resultMessage: readTag(r.raw, 'ResultMessage') || '',
   };
 }
 

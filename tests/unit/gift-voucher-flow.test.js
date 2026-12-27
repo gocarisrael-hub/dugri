@@ -16,6 +16,11 @@ const serverDir = path.join(__dirname, '..', '..', 'server');
 const realFetch = globalThis.fetch;
 
 const MP_URL = 'https://mp.test.example/GenericTransactionsService.asmx';
+const SITEVERIFY = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
+// A fake siteverify: like the test secret, it passes any "ok-" token every time
+// (so a refused replay can only be our own server's doing); "bad-" tokens fail;
+// `down` is a network failure.
+const ts = { calls: [], down: false };
 const ENV = {
   PUBLIC_BASE_URL: 'https://test.dugri.example',
   PAYMENT_PROVIDER: 'tranzila',
@@ -31,6 +36,9 @@ const ENV = {
   MULTIPASS_POS_ID: '11281',
   MULTIPASS_TIMEOUT_MS: '200',
   GIFT_VOUCHER_RECHECK_MS: '0',
+  // Cloudflare's documented always-pass test keys; siteverify itself is the fake below.
+  TURNSTILE_SITE_KEY: '1x00000000000000000000AA',
+  TURNSTILE_SECRET_KEY: '1x0000000000000000000000000000000AA',
   ADMIN_KEY: 'owner-key',
   STAFF_KEY: 'staff-key',
 };
@@ -65,6 +73,8 @@ function mpReset() {
   mp.hangNext = false;
   mp.budgets = 0;
   mp.budgetDelays = [];
+  ts.calls = [];
+  ts.down = false;
 }
 const field = (xml, n) => mpLib.readTag(xml, n);
 function soap(method, inner) {
@@ -79,6 +89,13 @@ function mpAnswer(body, action) {
   const code = field(body, 'CardCode');
   const card = mp.cards[code];
   if (method === 'GetBudget') {
+    // As the test service answers an inactive card (2026-12-20), escaped markup and all.
+    if (card && card.inactive)
+      return soap(
+        method,
+        '<ResultId>34</ResultId><ResultMessage /><ErrorMessage>כרטיס לא מאוקטב &lt;br&gt;</ErrorMessage>'
+      );
+    if (card && card.silent) return soap(method, '<ResultId>9</ResultId><ErrorMessage />');
     if (!card)
       return soap(method, '<ResultId>3</ResultId><ErrorMessage>כרטיס לא קיים</ErrorMessage>');
     return soap(
@@ -95,6 +112,8 @@ function mpAnswer(body, action) {
     });
     if (!card)
       return soap(method, '<ResultId>3</ResultId><ErrorMessage>כרטיס לא קיים</ErrorMessage>');
+    if (card.refuseAdd)
+      return soap(method, `<ResultId>12</ResultId><ErrorMessage>${card.refuseAdd}</ErrorMessage>`);
     const want = Number(field(body, 'TranValue'));
     // `cap`: Multipass approving less than asked although the balance covers it.
     const approved = Math.min(want, card.balance, card.cap == null ? Infinity : card.cap);
@@ -183,6 +202,21 @@ beforeAll(async () => {
           json: async () => ({ transactions: Object.values(report) }),
         };
       }
+      if (String(url) === SITEVERIFY) {
+        const form = new URLSearchParams(String(opts.body));
+        const tok = form.get('response');
+        ts.calls.push(tok);
+        if (ts.down) throw new Error('ECONNREFUSED');
+        const ok = form.get('secret') === ENV.TURNSTILE_SECRET_KEY && /^ok-/.test(tok);
+        return {
+          ok: true,
+          status: 200,
+          json: async () =>
+            ok
+              ? { success: true, hostname: 'test.dugri.example' }
+              : { success: false, 'error-codes': ['invalid-input-response'] },
+        };
+      }
       if (String(url) === MP_URL) {
         const body = String(opts.body);
         if (mp.hangNext && body.includes('<AddTransaction')) {
@@ -235,8 +269,18 @@ async function post(urlPath, body, headers = {}) {
   });
   return { status: res.status, body: await res.json().catch(() => ({})) };
 }
+// check and add carry a fresh captcha token unless the test says otherwise.
+let tokens = 0;
 const gift = (c, op, body = {}, headers) =>
-  post(`/api/collections/${c.id}/gift/${op}`, { owner_token: c.owner_token, ...body }, headers);
+  post(
+    `/api/collections/${c.id}/gift/${op}`,
+    {
+      owner_token: c.owner_token,
+      ...(op === 'check' || op === 'add' ? { turnstile_token: 'ok-' + ++tokens } : {}),
+      ...body,
+    },
+    headers
+  );
 const payInit = (c, body = {}) =>
   post(`/api/collections/${c.id}/pay/init`, {
     owner_token: c.owner_token,
@@ -274,6 +318,178 @@ describe('switched off', () => {
       expect((await gift(c, 'list')).body).toEqual({ enabled: false });
     } finally {
       process.env.MULTIPASS_PASSWORD = ENV.MULTIPASS_PASSWORD;
+    }
+  });
+});
+
+describe('the captcha (Cloudflare Turnstile) on every check', () => {
+  it('the page gets the site key with the box', async () => {
+    const c = db.createCollection('מפתח');
+    const r = await gift(c, 'list');
+    expect(r.body).toMatchObject({ enabled: true, turnstile_site_key: ENV.TURNSTILE_SITE_KEY });
+    expect(r.body.copy.error_captcha).toBeTruthy();
+  });
+
+  it('a missing TURNSTILE_* key hides the box and closes the routes: no check without it', async () => {
+    for (const k of ['TURNSTILE_SITE_KEY', 'TURNSTILE_SECRET_KEY']) {
+      delete process.env[k];
+      try {
+        const c = db.createCollection('בלי ' + k);
+        expect((await gift(c, 'list')).body).toEqual({ enabled: false });
+        expect((await gift(c, 'check', { code: card(10) })).status).toBe(404);
+      } finally {
+        process.env[k] = ENV[k];
+      }
+    }
+    expect(mp.budgets).toBe(0);
+  });
+
+  it('a missing token: 403 with the owner message, and Multipass is never asked', async () => {
+    const c = db.createCollection('בלי טוקן');
+    const code = card(50);
+    for (const op of ['check', 'add']) {
+      const r = await gift(c, op, { code, amount: 10, turnstile_token: undefined });
+      expect(r).toEqual({
+        status: 403,
+        body: { error: 'captcha', message: settings.get('gift_voucher', 'error_captcha') },
+      });
+    }
+    expect(ts.calls).toHaveLength(0);
+    expect(mp.budgets).toBe(0);
+    expect(db.giftHolds(c.id)).toEqual([]);
+  });
+
+  it('a token Cloudflare fails: 403, Multipass never asked', async () => {
+    const c = db.createCollection('טוקן רע');
+    const r = await gift(c, 'check', { code: card(50), turnstile_token: 'bad-1' });
+    expect(r.status).toBe(403);
+    expect(r.body.error).toBe('captcha');
+    expect(ts.calls).toEqual(['bad-1']);
+    expect(mp.budgets).toBe(0);
+  });
+
+  it('siteverify unreachable: refused, not waved through', async () => {
+    const c = db.createCollection('קלאודפלר נפל');
+    ts.down = true;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const r = await gift(c, 'check', { code: card(50) });
+      expect(r.status).toBe(403);
+      expect(warn.mock.calls.flat().join()).toContain('[turnstile] siteverify failed');
+    } finally {
+      warn.mockRestore();
+    }
+    expect(mp.budgets).toBe(0);
+  });
+
+  it('a token is good for one check: the same token again is refused before Cloudflare', async () => {
+    const c = db.createCollection('טוקן פעמיים');
+    const code = card(50);
+    expect((await gift(c, 'check', { code, turnstile_token: 'ok-reused' })).status).toBe(200);
+    const again = await gift(c, 'add', { code, amount: 10, turnstile_token: 'ok-reused' });
+    expect(again.status).toBe(403);
+    expect(ts.calls).toEqual(['ok-reused']);
+    expect(mp.budgets).toBe(1);
+    // A fresh one goes through.
+    expect((await gift(c, 'add', { code, amount: 10 })).status).toBe(200);
+  });
+
+  it('captcha refusals are not counted as guesses', async () => {
+    const c = db.createCollection('לא ניחוש');
+    // Its own client address, so the shared 127.0.0.1 rate bucket is left alone.
+    const ip = { 'X-Forwarded-For': '10.7.7.7' };
+    for (let i = 0; i < 12; i++)
+      await gift(c, 'check', { code: '5', turnstile_token: 'bad-' + i }, ip);
+    expect((await gift(c, 'check', { code: card(10) }, ip)).status).toBe(200);
+  });
+
+  it('removing needs no token (it never reaches Multipass)', async () => {
+    const c = db.createCollection('הסרה בלי טוקן');
+    const r = await post(`/api/collections/${c.id}/gift/remove`, {
+      owner_token: c.owner_token,
+      id: 'x',
+    });
+    expect(r.status).toBe(200);
+  });
+});
+
+describe("Multipass's own words reach the buyer", () => {
+  // Refusals count as guesses: their own address keeps the shared bucket clear for
+  // the guessing-block tests at the end.
+  const OWN_IP = { 'X-Forwarded-For': '10.6.6.6' };
+  it("a refused check shows Multipass's text, cleaned of its <br>", async () => {
+    const c = db.createCollection('לא מאוקטב');
+    const code = card(50);
+    mp.cards[code].inactive = true;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const r = await gift(c, 'check', { code }, OWN_IP);
+      expect(r).toEqual({ status: 400, body: { error: 'refused', message: 'כרטיס לא מאוקטב' } });
+      // The log keeps the ResultId and the text, never the code.
+      const logged = warn.mock.calls.flat().join();
+      expect(logged).toContain('ResultId 34');
+      expect(logged).not.toContain(code);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('falls back to the settings message when Multipass sends no text', async () => {
+    const c = db.createCollection('בלי טקסט');
+    const code = card(50);
+    mp.cards[code].silent = true;
+    const r = await gift(c, 'check', { code }, OWN_IP);
+    expect(r.body).toEqual({
+      error: 'refused',
+      message: settings.get('gift_voucher', 'error_refused'),
+    });
+  });
+
+  it('a voucher Multipass refuses at pay time: its text, then ours', async () => {
+    const c = db.createCollection('נדחה בתשלום');
+    const code = card(100);
+    await gift(c, 'add', { code, amount: 100 });
+    mp.cards[code].inactive = true;
+    const r = await payInit(c);
+    expect(r.status).toBe(409);
+    expect(r.body.error).toBe('gift_changed');
+    expect(r.body.message).toBe(
+      'כרטיס לא מאוקטב — ' + settings.get('gift_voucher', 'balance_changed')
+    );
+  });
+
+  it('a redemption Multipass refuses: the buyer sees its text, the owner too', async () => {
+    const cfg = vi.spyOn(notify, 'isConfigured').mockReturnValue(true);
+    const alert = vi.spyOn(notify, 'sendSystemAlert').mockResolvedValue(true);
+    try {
+      const c = db.createCollection('סירוב במימוש');
+      const code = card(100);
+      await gift(c, 'add', { code, amount: 100 });
+      mp.cards[code].refuseAdd = 'השובר חסום &lt;br&gt;';
+      const r = await payInit(c);
+      expect(r.body.error).toBe('gift_short');
+      expect(r.body.message).toBe('השובר חסום — ' + settings.get('gift_voucher', 'short'));
+      expect(JSON.stringify(alert.mock.calls)).toContain('מולטיפאס: השובר חסום');
+    } finally {
+      cfg.mockRestore();
+      alert.mockRestore();
+    }
+  });
+
+  it('a partial approval tells the buyer how much of how much', async () => {
+    const cfg = vi.spyOn(notify, 'isConfigured').mockReturnValue(false);
+    try {
+      const c = db.createCollection('חלקי לקונה');
+      const code = card(100);
+      await gift(c, 'add', { code, amount: 100 });
+      mp.cards[code].cap = 6000;
+      const r = await payInit(c);
+      expect(r.body.error).toBe('gift_short');
+      expect(r.body.message).toBe(
+        'מהשובר אושרו 60 ₪ מתוך ' + PDF + ' ₪ — ' + settings.get('gift_voucher', 'short')
+      );
+    } finally {
+      cfg.mockRestore();
     }
   });
 });

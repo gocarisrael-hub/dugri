@@ -226,7 +226,9 @@ describe('replies', () => {
       addReply({ ResultId: 7, ApprovedSum: 0, MltpTransactionId: 0, ErrorMessage: 'כרטיס לא פעיל' })
     );
     const r = await mp.addTransaction({ cardCode: '111863716278', posTranId: 'p', amount: 10 });
-    expect(r).toEqual({ ok: false, resultId: 7, error: 'כרטיס לא פעיל' });
+    expect(r).toMatchObject({ ok: false, resultId: 7, error: 'כרטיס לא פעיל' });
+    // ResultMessage travels too: some replies explain themselves there.
+    expect(r.resultMessage).toContain('יתרת תקציב');
   });
 
   it('GetBudget reads the balance and the company, and charges nothing', async () => {
@@ -262,7 +264,7 @@ describe('replies', () => {
     const r = await mp.deleteTransaction('3639770');
     expect(sentField(0, 'TransactionId')).toBe('3639770');
     expect(sentField(0, 'CardCode')).toBe(null);
-    expect(r).toEqual({ ok: true, resultId: 0, error: null });
+    expect(r).toEqual({ ok: true, resultId: 0, error: null, resultMessage: '' });
   });
 
   it('a field outside the Result element is never read as part of the reply', async () => {
@@ -271,7 +273,12 @@ describe('replies', () => {
         '<DeleteTransactionResponse><DeleteTransactionResult><ResultId>12</ResultId><ErrorMessage>לא ניתן</ErrorMessage>' +
         '</DeleteTransactionResult></DeleteTransactionResponse></soap:Body></soap:Envelope>'
     );
-    expect(await mp.deleteTransaction('1')).toEqual({ ok: false, resultId: 12, error: 'לא ניתן' });
+    expect(await mp.deleteTransaction('1')).toEqual({
+      ok: false,
+      resultId: 12,
+      error: 'לא ניתן',
+      resultMessage: '',
+    });
   });
 });
 

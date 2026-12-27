@@ -28,7 +28,40 @@ const COPY = {
   balance_note: 'יתרה בשובר: {balance} ₪',
   balance_changed: 'היתרה באחד השוברים השתנתה, אז עדכנו את הסכום. בדקו ולחצו שוב לתשלום',
   short: 'לא כל הסכום ירד מהשובר',
+  error_captcha: 'לא הצלחנו לוודא שאתם לא רובוט. חכו רגע ונסו שוב',
 };
+// Cloudflare's documented always-pass test site key.
+const SITE_KEY = '1x00000000000000000000AA';
+const TURNSTILE_JS = 'https://challenges.cloudflare.com/turnstile/v0/api.js*';
+
+// A stand-in for Cloudflare's Turnstile script: a 300px widget (its real
+// "flexible" minimum) that hands out tok-1, tok-2, … — one after render, one after
+// every reset — and records what the page asked of it in window.__ts.
+const FAKE_TURNSTILE = `
+  window.turnstile = {
+    render(el, opts) {
+      const ts = (window.__ts = { opts: { ...opts, callback: undefined }, n: 0, resets: 0 });
+      ts.give = () => setTimeout(() => opts.callback('tok-' + ++ts.n), 30);
+      const w = document.createElement('div');
+      w.style.cssText = 'width:300px;height:65px;border:1px solid #ccc';
+      w.dataset.testid = 'fake-turnstile';
+      el.appendChild(w);
+      ts.give();
+      return 'w1';
+    },
+    reset() {
+      window.__ts.resets++;
+      window.__ts.give();
+    },
+  };`;
+async function fakeTurnstile(page) {
+  const loads = [];
+  await page.route(TURNSTILE_JS, (route) => {
+    loads.push(route.request().url());
+    return route.fulfill({ contentType: 'text/javascript', body: FAKE_TURNSTILE });
+  });
+  return loads;
+}
 
 async function makeParty(request) {
   const r = await request.post('/api/collections', { data: { honoree_name: 'נועה' } });
@@ -37,19 +70,33 @@ async function makeParty(request) {
 }
 
 // A fake of the voucher routes: balances by code, the holds the page has added.
-async function fakeGift(page, { balances = {}, refuse = {} } = {}) {
-  const state = { holds: [], seq: 0, payInit: [], blocked: false };
+async function fakeGift(page, { balances = {}, refuse = {}, enabled = true } = {}) {
+  const state = { holds: [], seq: 0, payInit: [], blocked: false, tokens: [], captchaFails: false };
+  state.scriptLoads = await fakeTurnstile(page);
   await page.route('**/api/collections/*/gift/*', async (route) => {
     const op = route.request().url().split('/gift/')[1];
     const body = route.request().postDataJSON() || {};
     const json = (status, data) => route.fulfill({ status, json: data });
-    if (op === 'list') return json(200, { enabled: true, copy: COPY, gift: state.holds });
+    if (op === 'list') {
+      if (!enabled) return json(200, { enabled: false });
+      return json(200, {
+        enabled: true,
+        copy: COPY,
+        gift: state.holds,
+        turnstile_site_key: SITE_KEY,
+      });
+    }
     if (op === 'remove') {
       state.holds = state.holds.filter((h) => h.id !== body.id);
       return json(200, { gift: state.holds });
     }
     if (state.blocked) return json(429, { error: 'blocked', message: COPY.blocked });
-    if (refuse[body.code]) return json(400, { error: 'refused', message: COPY.error_refused });
+    // check and add each need a token, as the server does.
+    state.tokens.push(body.turnstile_token);
+    if (!body.turnstile_token || state.captchaFails)
+      return json(403, { error: 'captcha', message: COPY.error_captcha });
+    // Multipass's own words, as the server passes them on.
+    if (refuse[body.code]) return json(400, { error: 'refused', message: refuse[body.code] });
     const balance = balances[body.code];
     if (balance == null) return json(400, { error: 'refused', message: COPY.error_refused });
     if (op === 'check') return json(200, { balance });
@@ -297,4 +344,98 @@ test('with no voucher covering the order, the pay button is left alone', async (
   await page.getByTestId('gift-add').click();
   await expect(page.getByTestId('gift-summary')).toBeVisible();
   await expect(page.locator('#cardPayBtn #btnMark')).toHaveCount(1);
+});
+
+// BUYME: a captcha on every voucher check (Cloudflare Turnstile).
+test('every check carries a fresh captcha token, and the widget is reset after each', async ({
+  page,
+  request,
+}) => {
+  const state = await fakeGift(page, { balances: { 777: 40 } });
+  await openOwnerCheckout(page, request);
+  // Not loaded until the box is opened.
+  expect(state.scriptLoads).toHaveLength(0);
+  await page.getByTestId('gift-toggle').click();
+  await expect(page.getByTestId('fake-turnstile')).toBeVisible();
+  expect(state.scriptLoads).toHaveLength(1);
+  expect(state.scriptLoads[0]).toContain('render=explicit');
+  const opts = await page.evaluate(() => window.__ts.opts);
+  expect(opts).toMatchObject({ sitekey: SITE_KEY, language: 'he' });
+
+  await page.getByTestId('gift-code').fill('777');
+  await page.getByTestId('gift-check').click();
+  await expect(page.getByTestId('gift-msg')).toHaveText('יתרה בשובר: 40 ₪');
+  await page.getByTestId('gift-add').click();
+  await expect(page.getByTestId('gift-item')).toHaveCount(1);
+  // "מימוש" re-reads the balance, so it needs its own token: never the same one twice.
+  expect(state.tokens).toEqual(['tok-1', 'tok-2']);
+  expect(await page.evaluate(() => window.__ts.resets)).toBe(2);
+});
+
+test('the widget fits inside the voucher box (RTL, and on a phone)', async ({ page, request }) => {
+  await fakeGift(page);
+  await openOwnerCheckout(page, request);
+  await page.getByTestId('gift-toggle').click();
+  const widget = await page.getByTestId('fake-turnstile').boundingBox();
+  const box = await page.getByTestId('gift-box').boundingBox();
+  const vw = page.viewportSize().width;
+  expect(widget.x).toBeGreaterThanOrEqual(box.x - 1);
+  expect(widget.x + widget.width).toBeLessThanOrEqual(Math.min(box.x + box.width, vw) + 1);
+});
+
+test('a refused captcha shows the owner message and asks Multipass nothing', async ({
+  page,
+  request,
+}) => {
+  const state = await fakeGift(page, { balances: { 888: 40 } });
+  state.captchaFails = true;
+  await openOwnerCheckout(page, request);
+  await page.getByTestId('gift-toggle').click();
+  await page.getByTestId('gift-code').fill('888');
+  await page.getByTestId('gift-check').click();
+  await expect(page.getByTestId('gift-msg')).toHaveText(COPY.error_captcha);
+  await expect(page.getByTestId('gift-amount')).toBeHidden();
+  // A new token is on its way for the next try.
+  await expect.poll(() => page.evaluate(() => window.__ts.resets)).toBe(1);
+});
+
+test('with the box off, the captcha script never loads', async ({ page, request }) => {
+  const state = await fakeGift(page, { enabled: false });
+  await openOwnerCheckout(page, request);
+  await expect(page.getByTestId('gift-box')).toBeHidden();
+  expect(state.scriptLoads).toHaveLength(0);
+});
+
+test("a voucher Multipass refuses shows Multipass's own words", async ({ page, request }) => {
+  await fakeGift(page, { refuse: { 999: 'כרטיס לא מאוקטב' } });
+  await openOwnerCheckout(page, request);
+  await page.getByTestId('gift-toggle').click();
+  await page.getByTestId('gift-code').fill('999');
+  await page.getByTestId('gift-check').click();
+  await expect(page.getByTestId('gift-msg')).toHaveText('כרטיס לא מאוקטב');
+});
+
+// The real Cloudflare script with Cloudflare's always-pass TEST site key, which
+// hands out the dummy token XXXX.DUMMY.TOKEN.XXXX. Chromium only: it is the one
+// test here that needs the network, and once is enough to prove the real widget
+// renders in the box and its token reaches the request.
+test('the real Turnstile widget, with the test site key, sends its token', async ({
+  page,
+  request,
+  browserName,
+}) => {
+  test.skip(browserName !== 'chromium', 'the network test runs once, in Chromium');
+  const state = await fakeGift(page, { balances: { 123: 40 } });
+  await page.unroute(TURNSTILE_JS);
+  await openOwnerCheckout(page, request);
+  await page.getByTestId('gift-toggle').click();
+  // The widget's iframe sits in a closed shadow root; its token lands in this input.
+  await expect(page.locator('#giftCaptcha input[name="cf-turnstile-response"]')).toHaveValue(
+    'XXXX.DUMMY.TOKEN.XXXX',
+    { timeout: 20000 }
+  );
+  await page.getByTestId('gift-code').fill('123');
+  await page.getByTestId('gift-check').click();
+  await expect(page.getByTestId('gift-msg')).toHaveText('יתרה בשובר: 40 ₪', { timeout: 25000 });
+  expect(state.tokens).toEqual(['XXXX.DUMMY.TOKEN.XXXX']);
 });

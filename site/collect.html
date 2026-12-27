@@ -2053,6 +2053,14 @@
         padding: 0;
         margin-inline-start: auto;
       }
+      .gift-captcha {
+        margin-top: 8px;
+        max-width: 100%;
+        overflow: hidden;
+      }
+      .gift-captcha:empty {
+        display: none;
+      }
       .gift-redeem {
         margin-top: 8px;
       }
@@ -3493,6 +3501,9 @@
                   בדיקת יתרה
                 </button>
               </div>
+              <!-- Cloudflare Turnstile: every balance check needs one (BUYME). Drawn here
+                   by js/gift-voucher.js when the box opens; its script loads only then. -->
+              <div class="gift-captcha" id="giftCaptcha" data-testid="gift-captcha"></div>
               <div class="gift-redeem hidden" id="giftRedeem">
                 <label class="fld" for="giftAmount" data-edit="collect-gift-amount-label"
                   >סכום למימוש מהשובר</label
