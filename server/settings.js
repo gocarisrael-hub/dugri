@@ -849,6 +849,21 @@ const REGISTRY = {
       max: 160,
       default: 'הסכום למימוש לא יכול להיות גבוה מהיתרה בשובר',
     },
+    // The title of the dialog a failed "בדיקת יתרה" / "מימוש" opens; its body is
+    // the message (Multipass's own words, or one of the texts below).
+    title_check: { kind: 'text', tokens: [], max: 80, default: 'לא הצלחנו לבדוק את השובר' },
+    title_add: { kind: 'text', tokens: [], max: 80, default: 'לא הצלחנו לממש את השובר' },
+    // A voucher already on this order, checked or added again: how much of it is
+    // on the order, and what to do to change that. Shown in place of the redeem
+    // step, so the page never offers an amount it would then refuse.
+    already_held: {
+      kind: 'text',
+      tokens: ['amount'],
+      max: 160,
+      default: 'השובר כבר בהזמנה עם {amount} ₪. כדי לשנות את הסכום, הסירו אותו והוסיפו מחדש',
+    },
+    // The older, amount-less text for the same case. Shown only if `already_held`
+    // is saved empty; kept so settings saved with it stay valid.
     error_duplicate: { kind: 'text', tokens: [], max: 120, default: 'השובר הזה כבר נוסף להזמנה' },
     blocked: {
       kind: 'text',

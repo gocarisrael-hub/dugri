@@ -495,6 +495,10 @@ describe("Multipass's own words reach the buyer", () => {
 });
 
 describe('check, add, remove', () => {
+  // The re-check tests below use their own client address, so the shared 127.0.0.1
+  // rate-limit bucket the guessing-block tests count on is left alone.
+  const OWN_IP = { 'X-Forwarded-For': '10.7.7.7' };
+
   it('check reads the balance in shekels and takes nothing', async () => {
     const c = db.createCollection('בדיקת יתרה');
     const code = card(150.5);
@@ -532,6 +536,68 @@ describe('check, add, remove', () => {
     expect((await gift(c, 'add', { code, amount: 41 })).body.error).toBe('amount');
     expect((await gift(c, 'add', { code, amount: 40 })).status).toBe(200);
     expect((await gift(c, 'add', { code, amount: 10 })).body.error).toBe('duplicate');
+  });
+
+  it('check on a voucher already on the order: the balance, how much is on, and what to do', async () => {
+    const c = db.createCollection('בדיקה חוזרת');
+    const code = card(122.96);
+    expect((await gift(c, 'add', { code, amount: 20.5 }, OWN_IP)).status).toBe(200);
+    const r = await gift(c, 'check', { code }, OWN_IP);
+    expect(r).toEqual({
+      status: 200,
+      body: {
+        balance: 122.96,
+        held: 20.5,
+        message: 'השובר כבר בהזמנה עם 20.5 ₪. כדי לשנות את הסכום, הסירו אותו והוסיפו מחדש',
+      },
+    });
+    expect(JSON.stringify(r.body)).not.toContain(code);
+    // Another voucher on the same order is not "already on".
+    expect((await gift(c, 'check', { code: card(10) }, OWN_IP)).body).toEqual({ balance: 10 });
+    // Nor is the same voucher on another order.
+    expect((await gift(db.createCollection('אחרת'), 'check', { code }, OWN_IP)).body).toEqual({
+      balance: 122.96,
+    });
+    // Once removed, it can be checked and redeemed afresh.
+    const id = (await gift(c, 'list', {}, OWN_IP)).body.gift[0].id;
+    await gift(c, 'remove', { id }, OWN_IP);
+    expect((await gift(c, 'check', { code }, OWN_IP)).body).toEqual({ balance: 122.96 });
+    expect(mp.sent).toHaveLength(0);
+  });
+
+  it('add on a voucher already on the order: the same message with the amount on, nothing changed', async () => {
+    const c = db.createCollection('הוספה חוזרת');
+    const code = card(122.96);
+    await gift(c, 'add', { code, amount: 20 }, OWN_IP);
+    const r = await gift(c, 'add', { code, amount: 122.96 }, OWN_IP);
+    expect(r).toEqual({
+      status: 400,
+      body: {
+        error: 'duplicate',
+        held: 20,
+        message: 'השובר כבר בהזמנה עם 20 ₪. כדי לשנות את הסכום, הסירו אותו והוסיפו מחדש',
+      },
+    });
+    expect((await gift(c, 'list', {}, OWN_IP)).body.gift.map((h) => h.amount)).toEqual([20]);
+  });
+
+  it("the owner's own text and amount token; saved empty, the older text", async () => {
+    const c = db.createCollection('נוסח');
+    const code = card(50);
+    await gift(c, 'add', { code, amount: 15 }, OWN_IP);
+    settings.set('gift_voucher', 'already_held', 'כבר בפנים: {amount} ₪');
+    try {
+      expect((await gift(c, 'check', { code }, OWN_IP)).body.message).toBe('כבר בפנים: 15 ₪');
+      expect((await gift(c, 'add', { code, amount: 5 }, OWN_IP)).body.message).toBe(
+        'כבר בפנים: 15 ₪'
+      );
+      settings.set('gift_voucher', 'already_held', '');
+      expect((await gift(c, 'add', { code, amount: 5 }, OWN_IP)).body.message).toBe(
+        'השובר הזה כבר נוסף להזמנה'
+      );
+    } finally {
+      settings.reset('gift_voucher', 'already_held');
+    }
   });
 
   it('remove lets it go', async () => {
