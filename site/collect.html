@@ -1841,6 +1841,7 @@
       #payPanel.sales-paused #addressForm,
       #payPanel.sales-paused .coupon-box,
       #payPanel.sales-paused .pay-total,
+      #payPanel.sales-paused .gift-due,
       #payPanel.sales-paused .pay-trust,
       #payPanel.sales-paused #payErr,
       #payPanel.sales-paused #cardPayBtn,
@@ -1865,6 +1866,45 @@
         font-weight: 900;
         font-size: 19px;
         margin: 14px 0;
+      }
+      /* With a gift voucher: the row is the order total, the calculation's first
+         line, in the voucher line's size and layout (label right, amount left);
+         #giftDue below is the big line. */
+      .pay-total-label-gift {
+        display: none;
+      }
+      /* Inset like the voucher lines under it (.pay-collapse's 16px): the centred
+         total never showed that its own margin had dropped the inset. */
+      #payTotalRow.is-subtotal {
+        justify-content: flex-start;
+        font-size: 14px;
+        font-weight: 700;
+        margin: 14px 16px 0;
+      }
+      .pay-total.is-subtotal .pay-total-label {
+        display: none;
+      }
+      .pay-total.is-subtotal .pay-total-label-gift {
+        display: inline;
+        margin-inline-end: auto;
+      }
+      .pay-total.is-subtotal .pay-math {
+        text-align: start;
+      }
+      /* The big bottom line: .pay-total's look, under its own class so the
+         selectors that mean "the order total" never find two. */
+      .gift-due {
+        display: flex;
+        justify-content: center;
+        align-items: baseline;
+        flex-wrap: wrap;
+        gap: var(--price-gap);
+        font-weight: 900;
+        font-size: 19px;
+        margin: 10px 0 14px;
+      }
+      .gift-due.hidden {
+        display: none;
       }
       /* The multi-copy arithmetic, on its own full-width row under the total. */
       .pay-math {
@@ -3678,8 +3718,15 @@
           </span>
         </label>
 
-        <div class="pay-total">
-          לתשלום: <span class="pay-now amt"><span id="payTotal">79</span> ₪</span
+        <!-- With a gift voucher on the order this row becomes the first line of a
+             calculation: "סה״כ הזמנה" (smaller), then the voucher, then the big
+             "לתשלום:" with what is left for the card (#giftDue). js/gift-voucher.js
+             render() switches it. #payTotal stays the order total after coupon and
+             shipping either way: the one number everything else reads. -->
+        <div class="pay-total" id="payTotalRow">
+          <span class="pay-total-label">לתשלום:</span
+          ><span class="pay-total-label-gift" data-edit="collect-gift-order-total">סה״כ הזמנה</span>
+          <span class="pay-now amt"><span id="payTotal">79</span> ₪</span
           ><span class="was hidden" id="payWas"></span>
           <!-- The arithmetic behind the total ("₪199 × 5 + ₪39 משלוח"), so a
                multi-copy sum is never a number the buyer has to take on trust. -->
@@ -3690,10 +3737,13 @@
             <span data-edit="collect-gift-summary-line">שובר מתנה</span>
             <span class="amt">−<span id="giftSumAmt"></span> ₪</span>
           </div>
-          <div>
-            <span data-edit="collect-gift-remainder">נשאר לתשלום באשראי</span>
-            <span class="amt"><span id="giftRemainAmt" data-testid="gift-remainder"></span> ₪</span>
-          </div>
+        </div>
+        <!-- The bottom line of the calculation: what the card is charged, 0 when the
+             vouchers cover everything. Its label keeps the old remainder line's
+             content key, so a wording the owner saved there carries over. -->
+        <div class="gift-due hidden" id="giftDue" data-testid="gift-due">
+          <span data-edit="collect-gift-remainder">לתשלום:</span>
+          <span class="amt"><span id="giftRemainAmt" data-testid="gift-remainder"></span> ₪</span>
         </div>
         <div class="pay-err" id="payErr"></div>
 
@@ -3701,7 +3751,9 @@
              שעות מקבלת המילים") was dropped: it promised a 24-hour turnaround
              right beside a printed game quoted at 3 business days, and the
              option the buyer has selected already states its own time. -->
-        <p class="pay-trust" data-edit="collect-pay-trust">🔒 תשלום מאובטח בכרטיס אשראי</p>
+        <p class="pay-trust" id="payTrust" data-edit="collect-pay-trust">
+          🔒 תשלום מאובטח בכרטיס אשראי
+        </p>
 
         <!-- The SAME rule the owner sees beside her production queue, said to the
              person it costs a day. The clock starts when the word list closes,
@@ -8083,7 +8135,11 @@
         function syncPayBarAmount() {
           const total = document.getElementById('payTotal');
           if (!total) return;
-          const text = total.textContent + ' ₪';
+          // With gift vouchers on the order the card is charged what is left after
+          // them: the panel's bottom line, which giftUi.render just wrote.
+          const due = document.getElementById('giftDue');
+          const left = due && !due.classList.contains('hidden') && $('#giftRemainAmt');
+          const text = (left ? left.textContent : total.textContent) + ' ₪';
           ['payBarAmt', 'payTopAmt'].forEach((id) => {
             const amt = document.getElementById(id);
             if (amt) amt.textContent = text;

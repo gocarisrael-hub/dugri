@@ -34,6 +34,7 @@ export const WEBKIT_SPECS = [
   'home-view-size',
   'gift-voucher-toggle',
   'gift-voucher-dialog',
+  'gift-voucher-total',
 ];
 
 export default defineConfig({

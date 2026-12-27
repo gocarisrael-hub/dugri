@@ -327,15 +327,26 @@ export function createGiftVoucher({ api, ownerToken, onChange = () => {} }) {
       }
     },
     // Called by renderTotal with the order's total after coupon and shipping.
-    // Draws the "שובר מתנה −X ₪" and "נשאר לתשלום באשראי" lines, and turns the
-    // pay button into "אישור הזמנה" when the vouchers cover everything.
+    // With vouchers on, the checkout reads as a calculation: the total row turns
+    // into "סה״כ הזמנה", then "שובר מתנה −X ₪", then the big "לתשלום:" with what
+    // is left for the card (0 when covered, and then no "secure card payment"
+    // line). With none, everything is as it was. The pay button becomes
+    // "אישור הזמנה" when the vouchers cover everything.
     render(total, cardBtn) {
       due = Number(total) || 0;
       const g = enabled ? Math.min(sumCents(), cents(due)) : 0;
-      summary.classList.toggle('hidden', g <= 0);
-      if (g > 0) {
+      const on = g > 0;
+      const left = cents(due) - g;
+      summary.classList.toggle('hidden', !on);
+      const row = $('payTotalRow');
+      if (row) row.classList.toggle('is-subtotal', on);
+      const dueRow = $('giftDue');
+      if (dueRow) dueRow.classList.toggle('hidden', !on);
+      const trust = $('payTrust');
+      if (trust) trust.classList.toggle('hidden', on && left <= 0);
+      if (on) {
         $('giftSumAmt').textContent = fmt(nis(g));
-        $('giftRemainAmt').textContent = fmt(nis(cents(due) - g));
+        $('giftRemainAmt').textContent = fmt(nis(left));
       }
       // The button is relabelled only when the vouchers start or stop covering
       // the whole order, and never while the feature is off: rewriting it on every
