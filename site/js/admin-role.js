@@ -17,6 +17,11 @@
   // reachable only through the list, which is why the list is here too.
   var STAFF_PAGES = ['admin.html', 'admin-templates.html', 'admin-bench.html'];
 
+  // BUYME's reviewer (GIFT_REVIEW_KEY, server/review-access.js) has one page:
+  // the vouchers of the orders marked for review. Every other admin page sends
+  // her there, the orders page included, since that is the link she is given.
+  var REVIEWER_PAGE = 'admin-review.html';
+
   function currentPage() {
     var last = location.pathname.split('/').pop();
     return last || 'index.html';
@@ -123,8 +128,14 @@
       // A failed request resolves to the owner on purpose: this half is
       // presentation, and the server refuses the money either way. Leaving it
       // 'pending' forever would hide the owner's own revenue on a blip.
-      var role = data && data.role === 'staff' ? 'staff' : 'owner';
+      var role = data && (data.role === 'staff' || data.role === 'reviewer') ? data.role : 'owner';
       document.documentElement.setAttribute('data-admin-role', role);
+      if (role === 'reviewer') {
+        if (currentPage() !== REVIEWER_PAGE) {
+          location.replace(REVIEWER_PAGE + '?key=' + encodeURIComponent(key));
+        }
+        return;
+      }
       if (role !== 'staff') return;
       if (STAFF_PAGES.indexOf(currentPage()) === -1) refuse();
       else {

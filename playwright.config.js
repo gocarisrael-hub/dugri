@@ -100,6 +100,9 @@ export default defineConfig({
       // editor but never the money. Inert for every other spec — the scope only
       // applies to requests carrying this key.
       STAFF_KEY: 'dugri-staff',
+      // The THIRD key: BUYME's reviewer, who sees only the vouchers of orders the
+      // owner marked for review (server/review-access.js). Inert elsewhere.
+      GIFT_REVIEW_KEY: 'dugri-review',
       // A known unsubscribe signing key, so a test can mint the same signed link
       // the server would put in a buyer's mail without a route existing to hand
       // one out. Production generates and persists its own (server/unsubscribe.js).

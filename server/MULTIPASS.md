@@ -257,8 +257,9 @@ sends the owner an alert with the order, the voucher and card amounts, and each
 
 ## The owner's side
 
-In the order dialog on the orders page (`site/js/gift-voucher-admin.js`, owner key
-only; the staff key gets neither the section nor the routes):
+In the order dialog on the orders page (`site/js/gift-voucher-admin.js`, owner key;
+BUYME's reviewer gets the same section on her own page, see "BUYME review access"
+below; the staff key gets neither the section nor the routes):
 
 - each voucher on the order: last four digits, amount, status, date,
   `MltpTransactionId`, `PosTranId`, `CompanyId`, and any credits;
@@ -300,6 +301,46 @@ The report is on the revenue page (`site/admin-revenue.html`,
 one row per redemption in the Israel month it happened, totals by `CompanyId`
 (Multipass's settlement is separated by company), and what went back. BUYME's
 20% fee is on the voucher amount only.
+
+## BUYME review access
+
+BUYME's reviewer tests on staging herself: the buyer flow, and cancelling and
+crediting vouchers. She gets a third admin key, `GIFT_REVIEW_KEY` (role
+`reviewer`, `server/review-access.js`), beside the owner's and the staff key.
+Unset, the role does not exist.
+
+What her key reaches, enforced in `requireAdmin` for every admin route:
+
+- `GET /api/admin/whoami` and `GET /api/admin/collections`, which for her lists
+  only the orders marked for review, each as its reference, date, payment and
+  voucher records. No name, email, phone, address, comment, words or photos.
+- On a marked order: `…/gift/resolve` (GET, POST) and `…/gift/:n/cancel`,
+  `/credit`, `/op/lookup`, `/op/resolve`.
+- Everything else under `/api/admin` answers 403. A route about an order that is
+  not marked answers 404 `not found`, exactly like an order that does not exist.
+  It is an allowlist, so a new admin route is closed to her by default;
+  `tests/unit/gift-review-key.test.js` walks every registered route with her key.
+
+Her page is `admin-review.html?key=<GIFT_REVIEW_KEY>`. Any other admin page,
+`admin.html` included, sends her there. The owner can open the same page with her
+own key to see what the reviewer sees.
+
+Every voucher op records the role that ran it (`op.by`, `op.resolved_by`,
+`gift_settle.resolved_by`), and the log names it, e.g.
+`[gift-voucher] DG-1042: cancel on voucher 1 (•••• 4667) by reviewer`.
+
+To set it up (staging only):
+
+1. Set the key: `railway variables --set GIFT_REVIEW_KEY=<long random string>`
+   on the staging service. It must differ from `ADMIN_KEY` and `STAFF_KEY`
+   (a copy of either is ignored).
+2. Mark an order, owner key only (the staff key is refused):
+   `curl -X PATCH "$BASE/api/admin/collections/<id>?key=$ADMIN_KEY" -H 'Content-Type: application/json' -d '{"gift_review":true}'`.
+   `{"gift_review":false}` unmarks it.
+3. Send her `$BASE/admin-review.html?key=<GIFT_REVIEW_KEY>`.
+
+To revoke: unset `GIFT_REVIEW_KEY` (the role stops existing on the next
+deploy), or unmark the orders.
 
 ## Giving money back without the full code (decided, and a possible change)
 

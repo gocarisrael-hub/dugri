@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="dugri:page" content="admin-review.html" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex" />
+    <title>דוגרי · שוברי BUYME לבדיקה</title>
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link
+      rel="stylesheet"
+      href="/assets/fonts/fonts.css"
+      media="print"
+      onload="this.media = 'all'"
+    />
+    <noscript><link rel="stylesheet" href="/assets/fonts/fonts.css" /></noscript>
+    <!-- BUYME's reviewer (GIFT_REVIEW_KEY, server/review-access.js), Agent A.
+         The orders the owner marked for review, each with its payment and its
+         voucher section: the same js/gift-voucher-admin.js the owner's order
+         dialog uses, so she tests the real ביטול שובר / זיכוי שובר. The server
+         hands this key nothing else (no names, contacts, addresses, words), so
+         there is nothing else to hide here. js/admin-role.js sends her here from
+         any other admin page. -->
+    <script src="/js/admin-role.js"></script>
+    <style>
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+      body {
+        font-family: 'Heebo', Arial, sans-serif;
+        background: #f7f4ef;
+        color: #23201c;
+        padding: 22px 16px 60px;
+      }
+      .wrap {
+        max-width: 760px;
+        margin: 0 auto;
+      }
+      h1 {
+        font-size: 22px;
+        font-weight: 600;
+        margin-bottom: 4px;
+      }
+      .sub {
+        color: #6b645b;
+        font-size: 14px;
+        margin-bottom: 18px;
+      }
+      .order {
+        background: #fff;
+        border: 1px solid #e4ddd0;
+        border-radius: 12px;
+        padding: 14px 16px;
+        margin-bottom: 14px;
+      }
+      .order h2 {
+        font-size: 16px;
+        font-weight: 600;
+        margin-bottom: 8px;
+      }
+      fieldset {
+        border: 1px solid #e4ddd0;
+        border-radius: 10px;
+        padding: 10px 12px;
+        margin-top: 10px;
+        min-width: 0;
+      }
+      fieldset[hidden] {
+        display: none;
+      }
+      legend {
+        font-size: 13px;
+        font-weight: 600;
+        padding: 0 4px;
+      }
+      .muted {
+        color: #6b645b;
+        font-size: 12.5px;
+      }
+      .gift-warn {
+        border: 2px solid currentColor;
+        padding: 8px 10px;
+        margin: 6px 0;
+        font-weight: 700;
+      }
+      .pay-charge + .pay-charge {
+        margin-top: 10px;
+      }
+      .pay-head {
+        font-weight: 600;
+        margin-bottom: 4px;
+        overflow-wrap: anywhere;
+      }
+      .pay-lab {
+        color: #6b645b;
+      }
+      .gift-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 6px;
+      }
+      .gift-form {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: flex-end;
+        margin-top: 8px;
+      }
+      .fld {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .fld > span {
+        font-size: 12.5px;
+        color: #6b645b;
+      }
+      .fld input {
+        font: inherit;
+        font-size: 16px;
+        border: 1px solid #e4ddd0;
+        border-radius: 9px;
+        padding: 7px 9px;
+        background: #fff;
+        color: #23201c;
+        width: 14em;
+        max-width: 100%;
+      }
+      button {
+        font: inherit;
+        font-size: 13px;
+        font-weight: 700;
+        cursor: pointer;
+        border: 1px solid #8ca287;
+        background: #fff;
+        color: #4f6b4a;
+        border-radius: 9px;
+        padding: 6px 10px;
+        white-space: nowrap;
+      }
+      button.ghost {
+        border-color: #e4ddd0;
+        color: #4b463d;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .empty,
+      .err {
+        background: #fff;
+        border: 1px solid #e4ddd0;
+        border-radius: 12px;
+        padding: 18px 16px;
+      }
+      .err {
+        border-color: #a4443a;
+        color: #a4443a;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1>שוברי BUYME: הזמנות לבדיקה</h1>
+      <p class="sub">
+        ההזמנות שנפתחו לבדיקה, כל אחת עם התשלום שלה והשוברים שמומשו בה. מכאן אפשר לבטל שובר או לזכות
+        חלק ממנו.
+      </p>
+      <div id="list" data-testid="review-list"></div>
+    </div>
+    <script type="module">
+      import { renderGiftVouchers } from './js/gift-voucher-admin.js';
+      import { paymentCharges } from './js/payment-refs.js';
+
+      const key = new URLSearchParams(location.search).get('key') || '';
+      const list = document.getElementById('list');
+
+      function note(cls, text, testid) {
+        const d = document.createElement('div');
+        d.className = cls;
+        if (testid) d.dataset.testid = testid;
+        d.textContent = text;
+        return d;
+      }
+
+      function payment(c) {
+        const box = document.createElement('fieldset');
+        box.dataset.testid = 'review-pay';
+        const lg = document.createElement('legend');
+        lg.textContent = 'תשלום';
+        box.appendChild(lg);
+        const o = c.order || {};
+        const lines = [];
+        if (o.total != null) lines.push('סכום ההזמנה: ' + o.total + ' ₪');
+        const gift = (o.gift_vouchers || []).reduce((s, r) => s + Number(r.approved || 0), 0);
+        if (gift) lines.push('שולם בשוברים: ' + Math.round(gift * 100) / 100 + ' ₪');
+        for (const t of lines) box.appendChild(note('pay-head', t));
+        for (const ch of paymentCharges(c)) {
+          box.appendChild(
+            note(
+              'muted',
+              [
+                ch.label,
+                ch.methodLabel,
+                ch.amount != null ? ch.amount + ' ₪ בכרטיס' : null,
+                ch.paidAt ? new Date(ch.paidAt).toLocaleString('he-IL') : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')
+            )
+          );
+        }
+        if (!o.paid) box.appendChild(note('muted', 'ההזמנה עוד לא שולמה.'));
+        return box;
+      }
+
+      function card(c) {
+        const sec = document.createElement('section');
+        sec.className = 'order';
+        sec.dataset.testid = 'review-order';
+        sec.dataset.id = c.id;
+        const h = document.createElement('h2');
+        h.textContent =
+          'הזמנה ' +
+          (c.ref || c.order_no || c.id) +
+          (c.created_at ? ' · ' + new Date(c.created_at).toLocaleDateString('he-IL') : '') +
+          (c.status === 'cancelled' ? ' · בוטלה' : '');
+        sec.append(h, payment(c));
+        const box = document.createElement('fieldset');
+        box.dataset.testid = 'e-gift';
+        const lg = document.createElement('legend');
+        lg.textContent = 'שוברי מתנה (BUYME)';
+        const body = document.createElement('div');
+        box.append(lg, body);
+        sec.appendChild(box);
+        renderGiftVouchers(box, body, c, { key });
+        if (box.hidden) sec.appendChild(note('muted', 'אין שוברים בהזמנה הזאת.'));
+        return sec;
+      }
+
+      async function load() {
+        list.textContent = '';
+        if (!key) {
+          list.appendChild(note('err', 'חסר מפתח בכתובת (?key=).', 'review-error'));
+          return;
+        }
+        let r;
+        try {
+          r = await fetch('/api/admin/collections?key=' + encodeURIComponent(key));
+        } catch {
+          list.appendChild(note('err', 'אין חיבור לשרת. נסו לרענן.', 'review-error'));
+          return;
+        }
+        if (!r.ok) {
+          list.appendChild(note('err', 'המפתח לא תקין.', 'review-error'));
+          return;
+        }
+        // Her key gets only the marked orders; the owner's gets them all, and
+        // opening this page with it shows exactly what the reviewer sees.
+        const { collections = [] } = await r.json();
+        const marked = collections.filter((c) => c.gift_review === true);
+        if (!marked.length) {
+          list.appendChild(note('empty', 'עדיין אין הזמנות שנפתחו לבדיקה.', 'review-empty'));
+          return;
+        }
+        for (const c of marked) list.appendChild(card(c));
+      }
+      load();
+    </script>
+  </body>
+</html>
