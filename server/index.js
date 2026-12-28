@@ -4338,6 +4338,8 @@ async function prepareGift(c, order, charged) {
   if (!holds.length || due <= 0) return { credit, lines: [], covered: 0, remainder: due };
   let changed = false;
   let said = '';
+  let foreign = false;
+  const allowed = settings.get('gift_voucher', 'allowed_companies');
   for (const h of holds) {
     let r;
     try {
@@ -4353,6 +4355,31 @@ async function prepareGift(c, order, charged) {
           message: settings.get('gift_voucher', 'error_unavailable'),
         },
       };
+    }
+    // A voucher of a company we do not accept (by what Multipass says now, or by
+    // what it said when the voucher was added: settle sends by the stored one)
+    // leaves the order before any card window opens. A hold added before the
+    // allowlist existed is the case this catches.
+    if (
+      r.ok &&
+      !(
+        giftRules.companyAllowed(r.companyId, allowed) &&
+        giftRules.companyAllowed(h.company_id, allowed)
+      )
+    ) {
+      console.warn(
+        '[gift-voucher] ' +
+          db.orderRef(c) +
+          ': hold ****' +
+          h.last4 +
+          ' dropped at pay time: CompanyId ' +
+          (r.companyId ?? 'missing') +
+          ' not accepted'
+      );
+      db.removeGiftHold(c.id, h.id);
+      changed = true;
+      foreign = true;
+      continue;
     }
     const balance = r.ok ? Number(r.balance) || 0 : 0;
     if (!r.ok && !said) {
@@ -4377,10 +4404,11 @@ async function prepareGift(c, order, charged) {
       status: 409,
       refusal: {
         error: 'gift_changed',
-        // Multipass's words on a voucher it now refuses, then ours.
-        message: [said, settings.get('gift_voucher', 'balance_changed')]
-          .filter(Boolean)
-          .join(' — '),
+        // A voucher we do not accept: that, alone. Otherwise Multipass's words on
+        // a voucher it now refuses, then ours.
+        message: foreign
+          ? settings.get('gift_voucher', 'error_company')
+          : [said, settings.get('gift_voucher', 'balance_changed')].filter(Boolean).join(' — '),
         gift: db.giftHolds(c.id),
       },
     };
@@ -4423,6 +4451,13 @@ async function redeemGiftLines(c, lines, run, total) {
       if (rec.status !== 'not_attempted') db.dropGiftHolds(c.id, [lines[i].id]);
       db.setGiftSettle(c.id, { inflight: null });
     },
+    // Defence in depth: a line whose stored company is not accepted is never
+    // sent to AddTransaction; it is recorded refused with the buyer's text, and
+    // the run comes up short the normal way.
+    foreign: (l) =>
+      giftRules.companyAllowed(l.company_id, settings.get('gift_voucher', 'allowed_companies'))
+        ? ''
+        : settings.get('gift_voucher', 'error_company'),
     ...(process.env.GIFT_VOUCHER_RECHECK_MS != null
       ? { recheckMs: Number(process.env.GIFT_VOUCHER_RECHECK_MS) }
       : {}),

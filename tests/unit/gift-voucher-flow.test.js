@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -77,6 +77,9 @@ function mpReset() {
   ts.down = false;
 }
 const field = (xml, n) => mpLib.readTag(xml, n);
+// BUYME (1006) unless the card says otherwise; `company: null` sends no CompanyId.
+const companyTag = (card) =>
+  card.company === null ? '' : `<CompanyId>${card.company ?? 1006}</CompanyId>`;
 function soap(method, inner) {
   return (
     '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body>' +
@@ -100,7 +103,7 @@ function mpAnswer(body, action) {
       return soap(method, '<ResultId>3</ResultId><ErrorMessage>כרטיס לא קיים</ErrorMessage>');
     return soap(
       method,
-      `<ResultId>0</ResultId><UpdatedBugdet>${card.balance}</UpdatedBugdet><CompanyId>1006</CompanyId><ErrorMessage />`
+      `<ResultId>0</ResultId><UpdatedBugdet>${card.balance}</UpdatedBugdet>${companyTag(card)}<ErrorMessage />`
     );
   }
   if (method === 'AddTransaction') {
@@ -119,7 +122,7 @@ function mpAnswer(body, action) {
     const approved = Math.min(want, card.balance, card.cap == null ? Infinity : card.cap);
     card.balance -= approved;
     const id = ++mp.tx;
-    const reply = `<ResultId>0</ResultId><ApprovedSum>${approved}</ApprovedSum><MltpTransactionId>${id}</MltpTransactionId><CompanyId>1006</CompanyId><UpdatedBugdet>${card.balance}</UpdatedBugdet><ErrorMessage /><OperationCode>rcAddTransaction</OperationCode><PosTranId>${field(body, 'PosTranId')}</PosTranId>`;
+    const reply = `<ResultId>0</ResultId><ApprovedSum>${approved}</ApprovedSum><MltpTransactionId>${id}</MltpTransactionId>${companyTag(card)}<UpdatedBugdet>${card.balance}</UpdatedBugdet><ErrorMessage /><OperationCode>rcAddTransaction</OperationCode><PosTranId>${field(body, 'PosTranId')}</PosTranId>`;
     addHistory(code, { id, pos: field(body, 'PosTranId'), approved: approved / 100 });
     return soap(method, reply);
   }
@@ -1087,6 +1090,224 @@ describe('review #788: a legacy session', () => {
 
 // Last on purpose: every test here comes from the same address, so once this one
 // blocks it, nothing after it could add a voucher.
+describe('BUYME only: vouchers of other Multipass companies are refused', () => {
+  // Refusals count as guesses: their own address keeps the shared bucket clear.
+  const OWN_IP = { 'X-Forwarded-For': '10.8.8.8' };
+  const TEXT = () => settings.get('gift_voucher', 'error_company');
+  function foreignCard(balanceNis, company = 1321) {
+    const code = card(balanceNis);
+    mp.cards[code].company = company;
+    return code;
+  }
+  afterEach(() => settings.reset('gift_voucher', 'allowed_companies'));
+
+  it('the default is BUYME (1006) alone, and a BUYME voucher is checked and added', async () => {
+    expect(settings.get('gift_voucher', 'allowed_companies')).toEqual([1006]);
+    const c = db.createCollection('באיימי');
+    const code = card(50);
+    expect((await gift(c, 'check', { code }, OWN_IP)).body).toEqual({ balance: 50 });
+    expect((await gift(c, 'add', { code, amount: 20 }, OWN_IP)).status).toBe(200);
+    expect(db.giftHoldsForRedeem(c.id)).toEqual([
+      expect.objectContaining({ code, company_id: 1006 }),
+    ]);
+  });
+
+  it('check and add: another company is refused with the owner text, the balance unsaid, no hold', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const c = db.createCollection('חברה אחרת');
+      const code = foreignCard(3293.54);
+      for (const op of ['check', 'add']) {
+        const r = await gift(c, op, { code, amount: 10 }, OWN_IP);
+        expect(r).toEqual({ status: 400, body: { error: 'company', message: TEXT() } });
+      }
+      expect(db.giftHoldsForRedeem(c.id)).toEqual([]);
+      expect(mp.sent).toEqual([]);
+      const logged = warn.mock.calls.flat().join('\n');
+      expect(logged).toContain('CompanyId 1321 not accepted');
+      expect(logged).not.toContain(code);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(TEXT()).toBe('השובר הזה לא של BUYME, ולכן אי אפשר לממש אותו כאן');
+  });
+
+  it('a balance answer with no CompanyId is refused (fail closed) and logged', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const c = db.createCollection('בלי חברה');
+      const code = foreignCard(40, null);
+      for (const op of ['check', 'add']) {
+        const r = await gift(c, op, { code, amount: 10 }, OWN_IP);
+        expect(r).toEqual({ status: 400, body: { error: 'company', message: TEXT() } });
+      }
+      expect(db.giftHoldsForRedeem(c.id)).toEqual([]);
+      expect(warn.mock.calls.flat().join('\n')).toContain(
+        'balance answer without CompanyId: refused'
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('counts toward the guessing block like a refused card', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const ip = { 'X-Forwarded-For': '10.8.8.9' };
+    try {
+      const c = db.createCollection('חברה אחרת שוב ושוב');
+      const code = foreignCard(10);
+      for (let i = 0; i < 10; i++) expect((await gift(c, 'check', { code }, ip)).status).toBe(400);
+      const r = await gift(c, 'check', { code: card(10) }, ip);
+      expect(r.status).toBe(429);
+      expect(r.body.error).toBe('blocked');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("the owner's list decides: with 1321 added, that company's voucher is accepted", async () => {
+    settings.set('gift_voucher', 'allowed_companies', [1006, 1321]);
+    const c = db.createCollection('רשימה של הבעלים');
+    const code = foreignCard(30);
+    expect((await gift(c, 'check', { code }, OWN_IP)).body).toEqual({ balance: 30 });
+  });
+
+  it('the list is validated: never empty, positive whole ids, no repeats', () => {
+    for (const bad of [[], null, 1006, '1006', ['1006'], [0], [-1], [1.5], [1006, 1006]]) {
+      expect(() => settings.set('gift_voucher', 'allowed_companies', bad)).toThrow(
+        /invalid settings value/
+      );
+    }
+    expect(() =>
+      settings.set(
+        'gift_voucher',
+        'allowed_companies',
+        Array.from({ length: 21 }, (_, i) => i + 1)
+      )
+    ).toThrow(/at most 20/);
+    expect(settings.get('gift_voucher', 'allowed_companies')).toEqual([1006]);
+    expect(settings.set('gift_voucher', 'allowed_companies', [1006, 1321])).toEqual([1006, 1321]);
+  });
+
+  it('pay/init: a hold of another company (added before the list existed) leaves before any card window', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const c = db.createCollection('אחזקה ישנה');
+      const code = foreignCard(100);
+      db.addGiftHold(c.id, { code, amount: 30, balance: 100, companyId: 1321 });
+      const r = await payInit(c);
+      expect(r.status).toBe(409);
+      expect(r.body).toEqual({ error: 'gift_changed', message: TEXT(), gift: [] });
+      expect(db.giftHoldsForRedeem(c.id)).toEqual([]);
+      expect(mp.sent).toEqual([]);
+      expect(db.getCollection(c.id).order.pelecard).toBeFalsy();
+      // Without it, the card pays the whole order.
+      expect((await payInit(c)).body.charged).toBe(PDF);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('settle: a hold whose stored company is no longer accepted is never sent; the run comes up short', async () => {
+    const cfg = vi.spyOn(notify, 'isConfigured').mockReturnValue(true);
+    const alert = vi.spyOn(notify, 'sendSystemAlert').mockResolvedValue(true);
+    const remind = vi.spyOn(notify, 'sendPaymentReminder').mockResolvedValue(true);
+    try {
+      const c = db.createCollection('בדיקה בסליקה');
+      const code = card(30);
+      await gift(c, 'add', { code, amount: 30 }, OWN_IP);
+      expect((await payInit(c)).body.charged).toBe(PDF - 30);
+      const session = db.getCollection(c.id).order.pelecard.sessions.slice(-1)[0];
+      // The list changes while the card window is open (a deploy, an owner edit).
+      settings.set('gift_voucher', 'allowed_companies', [1321]);
+      charge(session.token, PDF - 30);
+      await sweep();
+      expect(mp.sent).toEqual([]);
+      const order = db.getCollection(c.id).order;
+      expect(order.paid).toBe(false);
+      expect(order.gift_vouchers).toEqual([
+        expect.objectContaining({
+          last4: code.slice(-4),
+          status: 'refused',
+          approved: 0,
+          error: TEXT(),
+          company_id: 1006,
+        }),
+      ]);
+      expect(order.gift_settle).toMatchObject({ state: 'short', missing: 30 });
+      expect(alert.mock.calls.map(([s]) => s)).toContain('מימוש שובר מתנה לא הושלם');
+    } finally {
+      cfg.mockRestore();
+      alert.mockRestore();
+      remind.mockRestore();
+    }
+  });
+
+  it('settle at pay/init (vouchers cover it all): the buyer is told the company text', async () => {
+    const cfg = vi.spyOn(notify, 'isConfigured').mockReturnValue(true);
+    const alert = vi.spyOn(notify, 'sendSystemAlert').mockResolvedValue(true);
+    try {
+      const c = db.createCollection('הכל בשובר זר');
+      const code = card(500);
+      await gift(c, 'add', { code, amount: 500 }, OWN_IP);
+      // prepareGift reads the list before the run; settle reads it again per line.
+      const realGet = settings.get;
+      let reads = 0;
+      const get = vi
+        .spyOn(settings, 'get')
+        .mockImplementation((s, k) =>
+          s === 'gift_voucher' && k === 'allowed_companies' && ++reads > 1 ? [1321] : realGet(s, k)
+        );
+      let r;
+      try {
+        r = await payInit(c);
+      } finally {
+        get.mockRestore();
+      }
+      expect(r.status).toBe(409);
+      expect(r.body.error).toBe('gift_short');
+      expect(r.body.message).toContain(TEXT());
+      expect(mp.sent).toEqual([]);
+    } finally {
+      cfg.mockRestore();
+      alert.mockRestore();
+    }
+  });
+});
+
+describe('after a short run the owner cancelled (staging order c8eca175, 27.12.2026)', () => {
+  it('pay/init asks for the whole order from the records, not the stale gift_settle.missing', async () => {
+    const cfg = vi.spyOn(notify, 'isConfigured').mockReturnValue(true);
+    const alert = vi.spyOn(notify, 'sendSystemAlert').mockResolvedValue(true);
+    const OWN_IP = { 'X-Forwarded-For': '10.8.8.10' };
+    try {
+      const c = db.createCollection('ביטול אחרי חסר');
+      const a = card(50);
+      const b = card(100);
+      await gift(c, 'add', { code: a, amount: 50 }, OWN_IP);
+      await gift(c, 'add', { code: b, amount: PDF - 50 }, OWN_IP);
+      mp.cards[b].refuseAdd = 'כרטיס לא מוכר';
+      const r = await payInit(c);
+      expect(r.body).toMatchObject({ error: 'gift_short', missing: PDF - 50 });
+      // The owner cancels the leg that went through (admin cancel, as on staging).
+      db.updateGiftRecord(c.id, 0, (rec) => {
+        rec.status = 'cancelled';
+        rec.cancelled_at = new Date().toISOString();
+      });
+      const order = db.getCollection(c.id).order;
+      expect(order.gift_settle).toMatchObject({ state: 'short', missing: PDF - 50 });
+      expect(order.gift_vouchers.map((x) => x.status)).toEqual(['cancelled', 'refused']);
+      // Nothing is taken from any voucher now, so the whole order is due.
+      const again = await payInit(c);
+      expect(again.status).toBe(200);
+      expect(again.body.charged).toBe(PDF);
+    } finally {
+      cfg.mockRestore();
+      alert.mockRestore();
+    }
+  });
+});
+
 describe('the guessing block', () => {
   // (6) Fifteen guesses fired at once: all used to pass blocked() before the first
   // failed. At most ten may reach Multipass.

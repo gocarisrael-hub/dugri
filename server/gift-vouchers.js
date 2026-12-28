@@ -169,6 +169,16 @@ function shortMessage(records, { short, partial, interpolate }) {
   return [first, short].filter(Boolean).join(' — ');
 }
 
+// Is this Multipass CompanyId one we accept (settings gift_voucher.allowed_companies)?
+// Fails closed: a missing or non-numeric id, or a list that is not a non-empty
+// array, is never allowed.
+function companyAllowed(companyId, allowed) {
+  if (!Array.isArray(allowed) || !allowed.length) return false;
+  if (companyId == null || companyId === '') return false;
+  const n = Number(companyId);
+  return Number.isSafeInteger(n) && allowed.some((a) => Number(a) === n);
+}
+
 // --- redeeming ---------------------------------------------------------------
 
 // PosTranId: ours, at most 50 characters, unique per ATTEMPT. One voucher line
@@ -284,6 +294,10 @@ async function redeemAll({
   // in the store before the next line is sent: a restart can never lose a
   // redemption that went through and invite a second one.
   onRecord = () => {},
+  // A line whose stored company is not accepted is refused here, before anything
+  // is sent: `foreign(line)` returns the text to record for it, or '' to go on.
+  // A hold added before the allowlist existed is caught this way.
+  foreign = () => '',
   now = () => new Date(),
   recheckMs,
   wait,
@@ -306,6 +320,15 @@ async function redeemAll({
     };
     if (missing > 0) {
       rec.status = 'not_attempted';
+      missing += toAgorot(l.amount);
+      records.push(rec);
+      onRecord(i, rec);
+      continue;
+    }
+    const refusal = foreign(l);
+    if (refusal) {
+      rec.status = 'refused';
+      rec.error = refusal;
       missing += toAgorot(l.amount);
       records.push(rec);
       onRecord(i, rec);
@@ -526,6 +549,7 @@ module.exports = {
   redeemOne,
   redeemAll,
   redeemedTotal,
+  companyAllowed,
   remainingOf,
   applyRefund,
   applyDelete,

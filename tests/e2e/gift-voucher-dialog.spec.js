@@ -9,6 +9,8 @@ import { COPY, fakeGift, heldText, openOwnerCheckout } from './helpers/gift-vouc
 // BUYME's inactive test card (ResultId 34) and the words Multipass sends with it, as the server passes them on.
 const INACTIVE = '111863716278';
 const INACTIVE_TEXT = 'כרטיס לא פעיל';
+// A test card of another Multipass company (CompanyId 1321): BUYME vouchers only, so the server refuses it at the check.
+const FOREIGN = '141979618646';
 
 async function expectDialog(page, title, text) {
   const dialog = page.getByTestId('gift-dialog');
@@ -57,6 +59,23 @@ for (const mode of ['live', 'redesign']) {
       await expect(page.getByTestId('gift-msg')).toHaveText(INACTIVE_TEXT);
       await page.keyboard.press('Escape');
       await expectClosedToCode(page);
+    });
+
+    test('a voucher of another company (not BUYME): the dialog says it cannot be used here, and no amount is offered', async ({
+      page,
+      request,
+    }) => {
+      const state = await fakeGift(page, { foreign: [FOREIGN] });
+      await openOwnerCheckout(page, request);
+      await page.getByTestId('gift-toggle').click();
+      await page.getByTestId('gift-code').fill(FOREIGN);
+      await page.getByTestId('gift-check').click();
+      await expectDialog(page, COPY.title_check, COPY.error_company);
+      await expect(page.getByTestId('gift-msg')).toHaveText(COPY.error_company);
+      await page.getByTestId('gift-dialog-ok').click();
+      await expectClosedToCode(page);
+      await expect(page.getByTestId('gift-amount')).toBeHidden();
+      expect(state.holds).toEqual([]);
     });
 
     test('a captcha that fails: the dialog says so; "הבנתי" closes it', async ({
