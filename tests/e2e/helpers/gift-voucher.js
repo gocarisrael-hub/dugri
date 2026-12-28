@@ -30,6 +30,7 @@ export const COPY = {
   already_held: 'השובר כבר בהזמנה עם {amount} ₪. כדי לשנות את הסכום, הסירו אותו והוסיפו מחדש',
   title_check: 'לא הצלחנו לבדוק את השובר',
   title_add: 'לא הצלחנו לממש את השובר',
+  error_company: 'השובר הזה לא של BUYME, ולכן אי אפשר לממש אותו כאן',
 };
 // The server's "already on the order" text, as heldText fills it.
 export const heldText = (amount) => COPY.already_held.replace('{amount}', String(amount));
@@ -73,7 +74,11 @@ export async function makeParty(request) {
 }
 
 // A fake of the voucher routes: balances by code, the holds the page has added.
-export async function fakeGift(page, { balances = {}, refuse = {}, enabled = true } = {}) {
+// `foreign`: codes of another Multipass company, refused as the server refuses them (error 'company').
+export async function fakeGift(
+  page,
+  { balances = {}, refuse = {}, foreign = [], enabled = true } = {}
+) {
   const state = {
     holds: [],
     seq: 0,
@@ -108,6 +113,8 @@ export async function fakeGift(page, { balances = {}, refuse = {}, enabled = tru
       return json(403, { error: 'captcha', message: COPY.error_captcha });
     // Multipass's own words, as the server passes them on.
     if (refuse[body.code]) return json(400, { error: 'refused', message: refuse[body.code] });
+    if (foreign.includes(body.code))
+      return json(400, { error: 'company', message: COPY.error_company });
     const balance = balances[body.code];
     if (balance == null) return json(400, { error: 'refused', message: COPY.error_refused });
     // A voucher already on the order (matched on the code, as the server's store does).

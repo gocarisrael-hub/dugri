@@ -222,6 +222,24 @@ only adds the voucher to the order as a hold.
 11. **Before a resend after a timeout**, "nothing found" is read back once more
     after a short pause (`GIFT_VOUCHER_RECHECK_MS`, default 3000), since the
     transaction may still be on its way inside Multipass.
+12. **BUYME vouchers only** (the owner's decision, 28.12.2026). Multipass
+    separates companies: on staging the test card of CompanyId 1321 passed
+    `GetBudget` (3293.54) but `AddTransaction` refused it ("כרטיס לא מוכר") at
+    settle, after the other voucher had been taken, so the order went short. The
+    setting `gift_voucher.allowed_companies` (default `[1006]`, BUYME; never
+    empty, positive whole ids, no repeats) is checked three times: - `gift/check` and `gift/add`: a `GetBudget` whose `CompanyId` is not on the
+    list, or has none (fail closed, logged), is refused (400, `error:
+'company'`) with the settings text `error_company`, counted as a failed
+    attempt like a refused card, and never becomes a hold; - pay/init's re-read: a hold whose `CompanyId` (now, or as stored when it was
+    added) is not on the list is dropped, and the buyer gets `gift_changed`
+    with `error_company` before any card window opens; - settle: a line whose stored `CompanyId` is not on the list is never sent to
+    `AddTransaction`; it is recorded `refused` with `error_company` and the run
+    comes up short the normal way.
+
+`order.gift_settle.missing` is what that run left missing, a record only. pay/init
+recomputes what is due from the voucher records (`giftCredit`: redeemed, net of
+credits, cancelled ones excluded) and the card parts, so a later cancel by the
+owner is reflected at once.
 
 **The captcha (Cloudflare Turnstile):** BUYME required one before their review,
 and the owner chose Turnstile (27.12.2026), reversing the spec's "no reCAPTCHA".

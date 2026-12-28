@@ -489,3 +489,35 @@ describe('redeeming keeps Multipass text, cleaned', () => {
     expect(refused.records[0]).toMatchObject({ status: 'refused', error: 'כרטיס לא מאוקטב' });
   });
 });
+
+describe('which companies are accepted (companyAllowed), and redeemAll refusing the others', () => {
+  it('matches the list and fails closed on anything missing or odd', () => {
+    expect(gv.companyAllowed(1006, [1006])).toBe(true);
+    expect(gv.companyAllowed('1006', [1006])).toBe(true);
+    expect(gv.companyAllowed(1321, [1006])).toBe(false);
+    for (const id of [null, undefined, '', 'x', 1006.5])
+      expect(gv.companyAllowed(id, [1006])).toBe(false);
+    for (const list of [[], null, undefined, '1006'])
+      expect(gv.companyAllowed(1006, list)).toBe(false);
+  });
+
+  it('a foreign line is recorded refused with the text, never sent, and later lines are not attempted', async () => {
+    const client = { addTransaction: vi.fn(), getLastTransactions: vi.fn() };
+    const out = await gv.redeemAll({
+      client,
+      lines: [
+        { code: '1111222233334444', amount: 30, company_id: 1321 },
+        { code: '5555666677778888', amount: 20, company_id: 1006 },
+      ],
+      total: 50,
+      orderRef: 'DG-1',
+      foreign: (l) => (gv.companyAllowed(l.company_id, [1006]) ? '' : 'לא של BUYME'),
+    });
+    expect(client.addTransaction).not.toHaveBeenCalled();
+    expect(out.records.map((r) => [r.last4, r.status, r.error])).toEqual([
+      ['4444', 'refused', 'לא של BUYME'],
+      ['8888', 'not_attempted', undefined],
+    ]);
+    expect(out.missing).toBe(50);
+  });
+});

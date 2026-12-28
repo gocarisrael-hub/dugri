@@ -871,6 +871,21 @@ const REGISTRY = {
       max: 120,
       default: 'יותר מדי ניסיונות, נסו שוב בעוד כמה דקות',
     },
+    // WHICH VOUCHERS ARE ACCEPTED, by Multipass CompanyId (the owner's decision,
+    // 28.12.2026: BUYME only, 1006). Multipass separates companies: a card of
+    // another company passes GetBudget but AddTransaction refuses it ("כרטיס לא
+    // מוכר", staging 27.12.2026), so it is refused at the balance check, before it
+    // can join an order, and again before anything is sent at settle. Never empty:
+    // an empty list would read as "allow all" to someone, so validation refuses it.
+    allowed_companies: { kind: 'ids', tokens: [], max: 20, default: [1006] },
+    // A voucher of a company not in allowed_companies (or a balance answer with no
+    // CompanyId at all): checked, added, or found on the order at pay time.
+    error_company: {
+      kind: 'text',
+      tokens: [],
+      max: 160,
+      default: 'השובר הזה לא של BUYME, ולכן אי אפשר לממש אותו כאן',
+    },
     // The captcha (Cloudflare Turnstile) on every voucher check was missing,
     // failed, or could not be verified.
     error_captcha: {
@@ -1318,6 +1333,18 @@ function validateValue(section, key, value) {
     if (value.split('\n').length > MAX_LINES)
       return 'value must be at most ' + MAX_LINES + ' lines';
     if (LINES_CONTROL_RE.test(value)) return 'value must not contain control characters';
+    return null;
+  }
+  if (kind === 'ids') {
+    // A list of numeric ids (Multipass CompanyIds). At least one, so the list can
+    // never be saved empty and so read as "no restriction"; positive integers
+    // only, no repeats, at most `max`.
+    const max = Number.isInteger(spec.max) ? spec.max : 20;
+    if (!Array.isArray(value) || value.length === 0) return 'value must be a non-empty array';
+    if (value.length > max) return 'value must have at most ' + max + ' ids';
+    if (!value.every((n) => Number.isSafeInteger(n) && n > 0))
+      return 'every id must be a positive integer';
+    if (new Set(value).size !== value.length) return 'ids must not repeat';
     return null;
   }
   if (kind === 'reminders') {

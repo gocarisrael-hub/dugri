@@ -26,6 +26,12 @@
 // all, or one Multipass refuses. Every route is also under a general per-client
 // rate limit, like pay/init.
 //
+// BUYME ONLY (the owner's decision, 28.12.2026): a balance answer whose CompanyId
+// is not in gift_voucher.allowed_companies (default [1006]), or that has none, is
+// refused with error_company, counted as a failed attempt, and never becomes a
+// hold. Multipass would refuse such a card at AddTransaction anyway ("כרטיס לא
+// מוכר"), after the card part of the order had already been charged.
+//
 // MULTIPASS'S OWN WORDS (BUYME's requirement): a refusal shows the buyer the text
 // Multipass sent, cleaned (rules.textFor: no tags, no long digit runs, 200
 // characters at most), and our settings message only when it sent none.
@@ -39,6 +45,7 @@ const COPY_KEYS = [
   'error_unavailable',
   'error_amount',
   'error_duplicate',
+  'error_company',
   'already_held',
   'title_check',
   'title_add',
@@ -71,6 +78,7 @@ function registerGiftVouchers(
     multipass.isConfigured() &&
     turnstile.isConfigured();
   const copy = () => Object.fromEntries(COPY_KEYS.map((k) => [k, settings.get('gift_voucher', k)]));
+  const allowedCompanies = () => settings.get('gift_voucher', 'allowed_companies');
 
   // Common gate: feature on, rate, owner, block. Returns the collection, or null
   // after answering.
@@ -135,8 +143,22 @@ function registerGiftVouchers(
         .json({ error: 'unavailable', message: settings.get('gift_voucher', 'error_unavailable') });
       return null;
     }
-    failed = !r.ok || !(Number(r.balance) > 0);
+    // A voucher of a company we do not accept counts as a failure, like a card
+    // Multipass refuses: to the buyer it is a code that cannot be used here.
+    const foreign = r.ok && !rules.companyAllowed(r.companyId, allowedCompanies());
+    failed = !r.ok || foreign || !(Number(r.balance) > 0);
     block.end(keys, failed);
+    if (foreign) {
+      // A balance answer with no CompanyId is refused too (fail closed), and
+      // said in the log, since Multipass always sent one so far.
+      if (r.companyId == null)
+        console.warn('[gift-voucher] balance answer without CompanyId: refused');
+      else console.warn('[gift-voucher] refused: CompanyId ' + r.companyId + ' not accepted');
+      res
+        .status(400)
+        .json({ error: 'company', message: settings.get('gift_voucher', 'error_company') });
+      return null;
+    }
     if (!r.ok) {
       // Multipass's own text, cleaned, to the log (with its ResultId, never the
       // code) and to the buyer; ours only when it sent none.
